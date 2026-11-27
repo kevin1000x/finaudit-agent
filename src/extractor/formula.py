@@ -549,7 +549,7 @@ def compute_metric(
             RefusalCode.RECONCILIATION_FAILED,
             f"批次 {batch.batch_id} 的会计恒等式校验未通过："
             f"{gate.identity}，差额 {gate.difference}，缺项 {list(gate.missing_fields)}。"
-            "闸门未通过时不产出数值。",
+            "闸门未通过时不产出数值。" + _unavailable_note(batch, gate.missing_fields),
             metric_id=metric_id,
             source=SOURCE_RECONCILE,
         )
@@ -574,7 +574,10 @@ def compute_metric(
     value = evaluate_formula(tree, batch)
     if isinstance(value, Refusal):
         return Refusal(
-            value.code, value.detail, metric_id=metric_id, source=value.source
+            value.code,
+            value.detail + _unavailable_note(batch, field_refs(tree)),
+            metric_id=metric_id,
+            source=value.source,
         )
 
     paths = field_refs(tree)
@@ -668,6 +671,21 @@ def compute_metric(
             for r in records
         ),
     )
+
+
+def _unavailable_note(batch: ExtractionBatch, paths) -> str:
+    """缺的输入里，抽取器记过「为什么没抽到」的那些，原样接在拒答理由后面（`D-049`）。
+
+    ⚠️ **只加在 `compute_metric` 这一层，不加进 `_operand`**：`evaluate_formula` 也被
+    `agent.answer` 拿合成夹具对象调用，那个对象没有 `unavailable_reason`。
+    加进 `_operand`，线上每一次缺字段都会变成 `AttributeError`。
+    """
+    notes = []
+    for path in dict.fromkeys(paths):
+        reason = batch.unavailable_reason(path)
+        if reason is not None:
+            notes.append(f"{path}：{reason}")
+    return (" 没抽到的原因 —— " + "；".join(notes)) if notes else ""
 
 
 def compute_metrics(

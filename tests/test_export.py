@@ -37,8 +37,9 @@ class _Rec:
 class _Batch:
     batch_id = "batch-test"
 
-    def __init__(self, records):
+    def __init__(self, records, unavailable=()):
         self.records = records
+        self.unavailable = list(unavailable)
 
 
 def _write_verified(tmp_path, fields, pdf, extra_meta=None):
@@ -122,6 +123,31 @@ def test_清单里有却没抽到是回归不是覆盖面变化(monkeypatch, tmp
             pdf=pdf,
         )
     assert "bs.total_liabilities" in str(e.value)
+
+
+def test_清单里有却没抽到时_拒绝理由带上抽不到的原因(monkeypatch, tmp_path, pdf):
+    """`D-049`：抽取器把「为什么没抽到」记在批次里。导出照旧整份拒绝，但要把原因说出来 ——
+    只说「没抽到」的话，操作者得自己去翻年报才知道是标签写法变了还是整张表没找到。
+    """
+    from extractor import record as rec
+
+    _write_verified(tmp_path, {"bs.total_assets": "100.5", "bs.total_liabilities": "40"}, pdf)
+    why = rec.UnavailableField(
+        field_id="bs.total_liabilities",
+        namespace="bs",
+        statement="合并资产负债表",
+        scope=rec.UnavailableScope.FIELD,
+        reason="bs.total_liabilities 的 label 变体在整份 PDF 上一次都没匹配上",
+    )
+    monkeypatch.setattr(
+        ex,
+        "extract_batch",
+        lambda *a, **k: _Batch([_Rec("bs.total_assets", Decimal("100.5"))], [why]),
+    )
+    with pytest.raises(ex.ExportRejected) as e:
+        ex.export_one("600519", 2023, pdf_path=pdf, verified_dir=tmp_path)
+    assert "bs.total_liabilities" in str(e.value)
+    assert "整份 PDF" in str(e.value)
 
 
 def test_没有核对清单就不给导出(monkeypatch, tmp_path, pdf):

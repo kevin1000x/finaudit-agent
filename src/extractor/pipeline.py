@@ -25,9 +25,16 @@ CONTEXT §6 记着 cninfo 的病根：`pipeline.py:758` 硬编码
 
 | 情形 | 处置 |
 |---|---|
-| 条目在**整份 PDF** 上一次都没匹配上 | 抛异常 —— 单一权威表里，一条匹配不到任何东西的规则只可能是写错了（L-36） |
+| 条目在**整份 PDF** 上一次都没匹配上 | 记为抽不到（`scope: field`）并带原因 —— 规则要么写错了（L-36），要么没覆盖这份年报的写法。**只拒这一个字段**（D-049；此前整份中止） |
 | 条目在目标报表区间内没匹配上，但别处匹配得上 | `ROW_ABSENT` —— 这张表确实没有这一行（SC-3） |
 | 条目在目标区间内匹配上**多行** | `ATTEMPTED_UNKNOWN` —— 试过但判不出是哪一行，不在两个已知态里挑一个报（L-10） |
+
+## 共用前提缺失：整表拒答（D-049）
+
+报表范围、期间、单位与币种是一张表上所有字段的共用前提。锚点不是恰好一个、找不到表头、
+读不出单位或币种、要的期间列绑不上、视图不是要抽的那张表 —— 这张表的行值类字段**整张**
+记为抽不到（`scope: table`），同一份年报的其他表照常抽。**不降级成逐字段**：逐字段的话，
+「凑巧绑得上」的那些会照常产出，而它们所在的表头或表刚刚被证明不可信。
 
 ## PDF 不落地
 
@@ -60,6 +67,8 @@ from .record import (
     RetrievalOutcome,
     Selection,
     SourceFreshness,
+    UnavailableField,
+    UnavailableScope,
     make_batch_id,
 )
 
@@ -130,9 +139,13 @@ SOURCE_PDF_LAYOUT = "cninfo:pdf/layout"
 
 
 class MappingZeroHit(ValueError):
-    """一条映射规则在整份 PDF 上零命中（L-36）。
+    """映射表或调用方式写错了：映射表里没有这张表的条目、行值类条目没给视图、附注读数器没给 PDF。
 
     **抛异常不返回 `Refusal`**：这是「我们写错了」，写不进用户文档（D-022 决策二）。
+
+    ⚠️ 名字来自它最初的用途（L-36：一条规则在整份 PDF 上零命中）。`D-049` 起零命中
+    **不再抛它**，改记为这一个字段抽不到 —— 在 171 份随机样本上，零命中多半是映射表
+    没覆盖那份年报的写法，不是规则写错了；为它中止整份会把同一份年报上有证据的字段一起丢掉。
     """
 
 
@@ -573,6 +586,45 @@ def _stamp_provenance(
     )
 
 
+def _table_prerequisite_problem(
+    view: StatementView, statement: str, row_entries: Sequence[FieldMapping]
+) -> str | None:
+    """一张表的**共用前提**齐不齐；不齐就返回整表拒答的原因（`D-049`）。
+
+    共用前提是报表范围、期间、单位与币种。缺了任何一样，这张表上**每一个**字段都站不住，
+    所以整表拒，不降级成逐字段 —— 三条负控制见 `tests/test_field_isolation.py`。
+
+    ⚠️ 同一口径解出多列（`AmbiguousColumnRole`）不在这里接，照旧往上抛：
+    那是「我们的列解析规则在这份版面上不够细」，见 `SheetHeader.by_role` 的 docstring。
+    """
+    if view.anchor.title != statement:
+        # 改前没有这一条：视图换成母公司表（它的行项目是合并表的真子集），十五行照样逐行匹配上。
+        return (
+            f"版面视图的锚点是 {view.anchor.title!r}（p{view.anchor.page}），不是要抽的 {statement!r}。"
+            "报表范围是共用前提：整表拒答，不从另一张表取数（D-049）。"
+        )
+    missing = [
+        name
+        for name, value in (("单位", view.header.unit), ("币种", view.header.currency))
+        if not (value or "").strip()
+    ]
+    if missing:
+        return (
+            f"{statement!r} 的表头读不到{'与'.join(missing)}。单位与币种是共用前提："
+            "整表拒答，不取「元 / 人民币」这个合理默认（L-34 / D-049）。"
+        )
+    unbound = sorted(
+        {e.column_header for e in row_entries if view.header.by_role(e.column_header) is None}
+    )
+    if unbound:
+        return (
+            f"{statement!r} 的表头里绑不到口径为 {unbound} 的列。"
+            f"已绑定的列是 {[(c.header_text, c.role) for c in view.header.columns]}。"
+            "期间是共用前提：整表拒答，不退而取某一列（L-34 / D-049）。"
+        )
+    return None
+
+
 def extract_records(
     view: StatementView | None,
     mapping: PdfMappingTable,
@@ -580,6 +632,7 @@ def extract_records(
     statement: str = DEFAULT_STATEMENT,
     batch: ExtractionBatch | None = None,
     pdf=None,
+    table_unavailable: str | None = None,
 ) -> ExtractionBatch:
     """把版面事实 + 映射表 → 一个批次的抽取记录。**不联网。**
 
@@ -590,6 +643,10 @@ def extract_records(
     `pdf` 只有不从行取值的两支 `kind` 需要（它们扫的是全篇章节锚点）。
     只跑行值类时可以不给；给了也不会被行值类那条路用到。
     `view` 在只跑 notes 类时可以是 `None`。
+
+    `table_unavailable` 是调用方已经判定的整表拒答原因（`D-049`）：`extract_batch` 在
+    `read_statement` 读不出这张表时传进来。给了它，这张表的行值类条目全部记为抽不到，
+    也就不再要 `view`；不取行值的条目照常走。
     """
     entries = mapping.for_statement(statement)
     if not entries:
@@ -620,6 +677,26 @@ def extract_records(
             source.pdf_sha256,
             definition_versions=snapshot_definition_versions(),
         )
+    row_entries = [e for e in entries if e.kind in _ROW_VALUED_KINDS]
+    table_problem = table_unavailable
+    if row_entries and table_problem is None:
+        if view is None:
+            raise MappingZeroHit(
+                f"{row_entries[0].field_id} 是 {row_entries[0].kind.name}，需要 view，而本次调用没有给。"
+            )
+        table_problem = _table_prerequisite_problem(view, statement, row_entries)
+    if row_entries and table_problem is not None:
+        for entry in row_entries:
+            batch.add_unavailable(
+                UnavailableField(
+                    field_id=entry.field_id,
+                    namespace=mapping.namespace,
+                    statement=statement,
+                    scope=UnavailableScope.TABLE,
+                    reason=table_problem,
+                )
+            )
+
     notes_ctx = _NotesContext(pdf)
     for entry in entries:
         if entry.kind is RecordKind.REPORT_METADATA:
@@ -633,24 +710,26 @@ def extract_records(
             continue
 
         if entry.kind in _ROW_VALUED_KINDS:
-            if view is None:
-                raise MappingZeroHit(
-                    f"{entry.field_id} 是 {entry.kind.name}，需要 view，而本次调用没有给。"
-                )
+            if table_problem is not None:
+                continue  # 上面已整表记为抽不到
+            # 前提检查已经保证这一列绑得上：期间列绑不上是整表拒答，走不到这里（D-049）。
             column = view.header.by_role(entry.column_header)
-            if column is None:
-                raise MappingZeroHit(
-                    f"{entry.field_id}：表头里绑不到口径为 {entry.column_header!r} 的列。"
-                    f"已绑定的列是 {[(c.header_text, c.role) for c in view.header.columns]}。"
-                    "口径类开关缺失即在读入边界 fail-closed，不退而取某一列（L-34）。"
-                )
             matched = tuple(row for row in view.rows if match_row(row, entry))
             if not matched and not any(entry.matches(seq) for seq in view.all_label_sequences):
-                raise MappingZeroHit(
-                    f"{entry.field_id} 的 label 变体 {entry.label_variants} "
-                    "在整份 PDF 上一次都没匹配上。单一权威表里，一条匹配不到任何东西的规则"
-                    "只可能是写错了（L-36）。"
+                batch.add_unavailable(
+                    UnavailableField(
+                        field_id=entry.field_id,
+                        namespace=mapping.namespace,
+                        statement=statement,
+                        scope=UnavailableScope.FIELD,
+                        reason=(
+                            f"{entry.field_id} 的 label 变体 {entry.label_variants} "
+                            "在整份 PDF 上一次都没匹配上：映射表没覆盖这份年报的写法，"
+                            "或者规则写错了（L-36）。只拒这一个字段，其余照常（D-049）。"
+                        ),
+                    )
                 )
+                continue
             facts = _facts_from_row(
                 entry,
                 view,
@@ -695,6 +774,21 @@ DEFAULT_EXTRACTION_PLAN = (
 #: 而那个异常的字面意思是「版面与实测形态不符」——一个**与真实原因无关**的报错。
 
 
+def _batch_or_refusal(batch: ExtractionBatch) -> ExtractionBatch | Refusal:
+    """一个字段都没抽到 ⇒ 整份拒答（`D-049` 决策 4）。
+
+    抽到哪怕一条，就把批次交出去；抽不到的连同原因留在 `batch.unavailable` 里。
+    """
+    if batch.records:
+        return batch
+    reasons = list(dict.fromkeys(item.reason for item in batch.unavailable))
+    return Refusal(
+        RefusalCode.UNAVAILABLE,
+        "这份年报上一个字段都没抽到。" + ("原因：" + "；".join(reasons) if reasons else ""),
+        source=SOURCE_PDF_LAYOUT,
+    )
+
+
 def extract_batch(
     stock_code: str,
     year: int,
@@ -721,7 +815,12 @@ def extract_batch(
     def _run(path: Path, source: ExtractionSource) -> ExtractionBatch | Refusal:
         try:
             with pdfplumber.open(str(path)) as pdf:
-                batch: ExtractionBatch | None = None
+                batch = ExtractionBatch.open(
+                    source.stock_code,
+                    source.fiscal_year,
+                    source.pdf_sha256,
+                    definition_versions=snapshot_definition_versions(),
+                )
                 for ns, stmt in steps:
                     # 只有含行值类条目的那几步才需要 view。
                     # **按条目的 `kind` 判，不按命名空间猜** —— 命名空间与 `kind`
@@ -729,14 +828,27 @@ def extract_batch(
                     # 按命名空间猜是 `L-35` 明令禁止的那种形状启发式。
                     entries = mappings[ns].for_statement(stmt)
                     needs_view = any(e.kind in _ROW_VALUED_KINDS for e in entries)
-                    view = read_statement(pdf, stmt, year) if needs_view else None
+                    view, table_problem = None, None
+                    if needs_view:
+                        try:
+                            view = read_statement(pdf, stmt, year)
+                        except locate.SheetHeaderNotFound as exc:
+                            # 锚点、表头、单位币种读不出 = 这张表的共用前提缺失。
+                            # 只拒这张表，同一份年报的其他表照常抽（D-049；此前整份拒答）。
+                            table_problem = str(exc)
                     batch = extract_records(
-                        view, mappings[ns], source, stmt, batch=batch, pdf=pdf
+                        view,
+                        mappings[ns],
+                        source,
+                        stmt,
+                        batch=batch,
+                        pdf=pdf,
+                        table_unavailable=table_problem,
                     )
-                assert batch is not None
-                return batch
+                return _batch_or_refusal(batch)
         except locate.SheetHeaderNotFound as exc:
             # 版面与实测形态不符 = 够不着那份数据，不是我们写错了（D-022 决策二）。
+            # 读表时抛的已在上面逐表接住；走到这里的是别处（如附注读数器）抛的。
             return Refusal(RefusalCode.UNAVAILABLE, f"{exc}", source=SOURCE_PDF_LAYOUT)
 
     if pdf_path is not None:

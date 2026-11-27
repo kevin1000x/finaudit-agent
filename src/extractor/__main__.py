@@ -186,6 +186,8 @@ def _cmd_extract(args) -> int:
         "reconciliation": gate.to_dict(),
         "sealed": batch.sealed,
         "records": [r.to_dict() for r in batch.records],
+        # 抽不到的字段连同原因（`D-049`）。不打出来，它们在证据里与「不在计划里」分不开。
+        "unavailable": [u.to_dict() for u in batch.unavailable],
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
