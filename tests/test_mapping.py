@@ -19,7 +19,6 @@ from extractor.mapping import (
 )
 from extractor.pipeline import (
     ExtractionSource,
-    MappingZeroHit,
     StatementView,
     extract_records,
 )
@@ -209,15 +208,21 @@ def test_映射表口径名不写成版面上的日期(bs):
 # --------------------------------------------------------------------------
 
 
-def test_整份PDF零命中的规则判为写错了(tmp_path, view, source):
-    """L-36：单一权威表里，一条匹配不到任何东西的规则只可能是写错了。"""
+def test_整份PDF零命中的规则只拒这一个字段(tmp_path, view, source):
+    """L-36 的判断原样保留：一条在整份 PDF 上匹配不到任何东西的规则，要么写错了，
+    要么没覆盖这份年报的写法。**`D-049` 起不再整份中止**：只拒这一个字段，原因记进批次。
+    """
     data = _valid_mapping_dict()
     data["entries"] = [data["entries"][0]]
     data["entries"][0]["label_variants"] = [{"label_fragments": ["资产总计（打错的）"]}]
     directory = _write_mapping(tmp_path, data)
     mapping = load_pdf_mapping("bs", directory)
-    with pytest.raises(MappingZeroHit, match="整份 PDF"):
-        extract_records(view, mapping, source)
+    batch = extract_records(view, mapping, source)
+    assert batch.records == []
+    [item] = batch.unavailable
+    assert item.field_id == data["entries"][0]["field_id"]
+    assert item.scope.name == "FIELD"
+    assert "整份 PDF" in item.reason
 
 
 def test_别处匹配得上但本表没有的行判为整行不存在(tmp_path, view, source):
@@ -315,14 +320,21 @@ def test_区间内命中多行时如实报判不出(tmp_path, view, source):
 
 
 def test_绑不到口径对应的列时fail_closed(tmp_path, view, source):
-    """L-34：口径类开关缺失即在读入边界拒绝，不退而取某一列。"""
+    """L-34：口径类开关缺失即在读入边界拒绝，不退而取某一列。
+
+    `D-049` 起这是**整表拒答**（期间是共用前提），记进批次的 `unavailable`，不再抛异常。
+    同一张表里其余条目一起拒的那一半，见 `test_field_isolation.py` 的错列负控制。
+    """
     data = _valid_mapping_dict()
     data["entries"] = [data["entries"][0]]
     data["entries"][0]["column_header"] = "本期发生额"
     directory = _write_mapping(tmp_path, data)
     mapping = load_pdf_mapping("bs", directory)
-    with pytest.raises(MappingZeroHit, match="本期发生额"):
-        extract_records(view, mapping, source)
+    batch = extract_records(view, mapping, source)
+    assert batch.records == []
+    [item] = batch.unavailable
+    assert item.scope.name == "TABLE"
+    assert "本期发生额" in item.reason
 
 
 # --------------------------------------------------------------------------

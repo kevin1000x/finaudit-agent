@@ -61,6 +61,8 @@ __all__ = [
     "MergeSemantics",
     "Selection",
     "ExtractionRecord",
+    "UnavailableScope",
+    "UnavailableField",
     "ExtractionBatch",
     "make_batch_id",
     "BASIS_FIELDS_BY_KIND",
@@ -491,6 +493,52 @@ class ExtractionRecord:
 
 
 
+class UnavailableScope(Enum):
+    """抽不到的范围（`D-049`）。两级，原因不同，处置也不同。"""
+
+    #: 单一标签失配：一条标签在整份 PDF 上零命中。只拒这一个字段。
+    FIELD = "field"
+    #: 共用前提缺失：报表范围、期间、单位与币种。这张表的行值类字段整张拒。
+    TABLE = "table"
+
+
+@dataclass(frozen=True)
+class UnavailableField:
+    """一个**抽不到**的字段，连同原因（`D-049`）。
+
+    ## 为什么不是 `ExtractionRecord`
+
+    记录是「一个字段的一次抽取，连同全部出处」。这里连那一行都没找到，
+    给不出页码与列头 —— 硬做成记录就得填一个假的出处，而 `L-34` 不许补默认值。
+
+    ## 为什么不干脆丢掉
+
+    丢掉的字段在批次里与「这个字段不在计划里」长得一模一样（复核 `RV-3` 的形状）。
+    放在与 `records` 并列的 `ExtractionBatch.unavailable` 里：看得见，带原因，不冒充抽取。
+    """
+
+    field_id: str
+    namespace: str
+    statement: str
+    scope: UnavailableScope
+    reason: str
+
+    def __post_init__(self) -> None:
+        for name in ("field_id", "namespace", "statement", "reason"):
+            _require_text(getattr(self, name), name)
+        if not isinstance(self.scope, UnavailableScope):
+            raise ValueError(f"scope 必须是 UnavailableScope 成员，实际是 {self.scope!r}")
+
+    def to_dict(self) -> dict:
+        return {
+            "field_id": self.field_id,
+            "namespace": self.namespace,
+            "statement": self.statement,
+            "scope": self.scope.value,
+            "reason": self.reason,
+        }
+
+
 @dataclass
 class ExtractionBatch:
     """一次抽取批次。身份键是 `(entity, period)`，即 `(stock_code, fiscal_year)`（D-024）。
@@ -535,6 +583,10 @@ class ExtractionBatch:
     #: 每一项自带 `derived: True` / `extracted_from_layout: False`（见
     #: `notes.reporting_period_months_provenance`），复核者不会去年报上找那一行。
     derived: list[Mapping[str, Any]] = field(default_factory=list)
+    #: **抽不到的字段，连同原因**（`D-049`）。与 `records` 并列，见 `UnavailableField`。
+    #: 一个字段要么在 `records` 里，要么在这里，不能两处都有 —— `add_record` 与
+    #: `add_unavailable` 各拦一个方向。
+    unavailable: list[UnavailableField] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         _require_text(self.batch_id, "batch_id")
@@ -579,7 +631,33 @@ class ExtractionBatch:
                 f"记录 {record.field_id!r} 的 batch_id {record.batch_id!r} "
                 f"不属批次 {self.batch_id!r}"
             )
+        if self.unavailable_reason(record.field_id) is not None:
+            raise ValueError(
+                f"{record.field_id!r} 已记为抽不到（{self.unavailable_reason(record.field_id)}），"
+                "不能再补一条记录 —— 一个字段要么抽到、要么抽不到（D-049）。"
+            )
         self.records.append(record)
+
+    def add_unavailable(self, item: UnavailableField) -> None:
+        """记一个抽不到的字段（`D-049`）。闩死后拒绝；已有记录或已记过的字段拒绝。"""
+        if self.sealed:
+            raise ValueError(
+                f"批次 {self.batch_id} 已闩死，不接受追加 {item.field_id!r}（L-13）。"
+            )
+        if self.by_field(item.field_id) is not None:
+            raise ValueError(
+                f"{item.field_id!r} 已经抽到了一条记录，不能再记为抽不到（D-049）。"
+            )
+        if self.unavailable_reason(item.field_id) is not None:
+            raise ValueError(f"{item.field_id!r} 已经记为抽不到，不重复记。")
+        self.unavailable.append(item)
+
+    def unavailable_reason(self, field_id: str) -> str | None:
+        """这个字段为什么没抽到；不在 `unavailable` 里就是 `None`。"""
+        for item in self.unavailable:
+            if item.field_id == field_id:
+                return item.reason
+        return None
 
     def seal(self, reconciliation: Any) -> None:
         """闸门判定完就闩死。之后 `add_record` 一律拒绝。"""

@@ -165,9 +165,12 @@ def export_one(
     got = {r.field_id: r for r in batch.records}
     missing = sorted(set(allow) - set(got))
     if missing:
+        # 抽取器记了「为什么没抽到」就一并说出来（`D-049`）。准入规则本身不变：照旧整份拒绝。
+        why = {u.field_id: u.reason for u in batch.unavailable}
         raise ExportRejected(
             "清单里有、这次没抽到：" + "、".join(missing)
             + "。**这是回归，不是覆盖面变化** —— 先查抽取器，别改清单。"
+            + "".join("\n  " + f + "：" + why[f] for f in missing if f in why)
         )
 
     mismatched = []
