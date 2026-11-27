@@ -66,6 +66,15 @@ def test_有记录不等于有值_不带值的记录单独数():
     assert readings["no_value"] == {"row_absent": 1}
 
 
+def test_闸门通过的份数单独报():
+    """资产负债表整表拒答时恒等式三项都缺，勾稽闸门（`D-018`）不过，这一份一个指标都算不了。
+    「可用字段」多不等于能算的多，所以闸门通过的份数单独报。"""
+    rows = _rows()
+    rows[0]["gate_passed"] = True
+    rows[1]["gate_passed"] = False
+    assert be.field_readings(rows)["gate_passed"] == 1
+
+
 def test_旧格式的行没有计划字段时不报逐字段读数():
     """`D-048` 那一批是改前跑的，行里没有 `planned`。宁可不报，也不拿别的东西凑一个分母。"""
     old = [{"stock": "600001", "status": "OK", "fields": PLANNED}]

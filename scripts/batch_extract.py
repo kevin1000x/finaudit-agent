@@ -111,6 +111,7 @@ def phase_extract(
     stocks: list[str] | None = None,
 ) -> None:
     from extractor.pipeline import DEFAULT_EXTRACTION_PLAN, extract_batch
+    from extractor.reconcile import reconcile_batch
     from extractor.record import CellState, RetrievalOutcome
 
     files = checked_pdfs(pdf_dir, manifest_path, year)
@@ -148,7 +149,9 @@ def phase_extract(
                 }
                 row.update(status="PARTIAL" if unavailable else "OK", n_records=len(batch.records),
                            fields=sorted(r.field_id for r in batch.records), unavailable=unavailable,
-                           no_value=no_value)
+                           no_value=no_value,
+                           # 闸门判定会闩死批次；这里已记完，之后不再往批次里加东西。
+                           gate_passed=bool(reconcile_batch(batch).passed))
             else:
                 row.update(status="REFUSED", code=batch.code.name, detail=str(batch.detail)[:300])
         row["seconds"] = round(time.time() - t0, 1)
@@ -233,6 +236,8 @@ def field_readings(rows: list) -> dict | None:
     - `available` / `planned`：抽到的计划字段数 / 计划字段数。拒答与异常的报告照样进分母，分子记 0。
     - `no_value`：`available` 里不带值的记录（`ROW_ABSENT` / `ATTEMPTED_UNKNOWN`）按类计数。
       它们是记录，公式却拒算（`formula._operand`），所以单独报，不混进分子了事。
+    - `gate_passed`：勾稽闸门（`D-018`）通过的份数。闸门不过，这一份一个指标都算不了 ——
+      资产负债表整表拒答时就是这样，哪怕利润表与现金流量表都抽到了。
 
     行里没有 `planned`（改前跑的那一批）就返回 `None`：宁可不报，不拿别的东西凑一个分母。
     """
@@ -240,7 +245,7 @@ def field_readings(rows: list) -> dict | None:
         return None
     per: dict = defaultdict(lambda: {"extracted": 0, "table": 0, "field": 0, "whole": 0})
     no_value: Counter = Counter()
-    available = planned = complete = 0
+    available = planned = complete = gate_passed = 0
     for r in rows:
         plan = list(r["planned"])
         fields = set(r.get("fields") or ()) & set(plan)
@@ -248,6 +253,7 @@ def field_readings(rows: list) -> dict | None:
         planned += len(plan)
         available += len(fields)
         complete += r["status"] == "OK"
+        gate_passed += r.get("gate_passed") is True
         no_value.update(kind for f, kind in (r.get("no_value") or {}).items() if f in fields)
         for f in plan:
             if f in fields:
@@ -260,7 +266,8 @@ def field_readings(rows: list) -> dict | None:
                 # 批次交出来了，这个字段却既没抽到也没记为抽不到 —— 那是抽取器的缺陷，不是一类结果。
                 raise ValueError(f"{r['stock']} 的 {f} 既不在记录里，也不在 unavailable 里")
     return {"reports": len(rows), "complete": complete, "available": available,
-            "planned": planned, "no_value": dict(no_value), "per_field": dict(per)}
+            "planned": planned, "no_value": dict(no_value), "gate_passed": gate_passed,
+            "per_field": dict(per)}
 
 
 def _table_reason_kind(reason: str) -> str:
@@ -332,6 +339,7 @@ def summarize(out: Path, financial_stocks: set[str]) -> str:
                   f"整份完成数：{readings['complete']} / {readings['reports']}",
                   f"可用字段：{readings['available']} / {readings['planned']}（拒答与异常的报告照样进分母）",
                   "其中不带值、公式拒算的记录：" + json.dumps(readings["no_value"], ensure_ascii=False),
+                  f"勾稽闸门通过（能算指标的前提，D-018）：{readings['gate_passed']} / {readings['reports']}",
                   "", "| 字段 | 抽到 | 整表拒 | 单字段拒 | 整份没出来 |", "|---|---:|---:|---:|---:|"]
         for f in sorted(readings["per_field"]):
             c = readings["per_field"][f]
