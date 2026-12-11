@@ -52,6 +52,7 @@ from .intent import (
     _is_ideograph,
     _match_alias,
     _match_entities,
+    _mentions,
     entity_codes,
     explicit_entities,
     sub_annual_period,
@@ -721,6 +722,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     #: 报告印的是「承自前一句」，承接的就得是前一句立下的那个，不是第一句的。
     #: 写下的东西认不出或认不准时是 `_Blocked`，见那个类。
     ctx_entity = None
+    ctx_names = ()
     ctx_period = None
     # 独立标题的限定也约束下一条写全公司和年份的声明。公司和年份始终单独判断。
     口径限定 = []
@@ -761,6 +763,9 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             )
         elif own_e is not None:
             下一主体 = own_e
+            # 不能只保存代码。下一句可能切换年度，届时同码记录来自另一份文件。
+            names = getattr(source, "entity_names", None) or {}
+            ctx_names = tuple(dict.fromkeys(name for _, name in _mentions(seg, names)))
         elif 生主体:
             下一主体 = _Blocked(
                 "前面最近一次写主体的那句话写的是「" + 生主体 + "」，"
@@ -829,6 +834,15 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             else:
                 前缀 += ctx_entity + " "
                 承.append("主体 " + ctx_entity)
+                if ctx_names and isinstance(下一期间, int):
+                    # 仅比对来源登记的名称。同码异名时把原名交还问答层核对，
+                    # 不能靠省略名称把前文的来源冲突变成一次成功的取数。
+                    selected = source.at(ctx_entity, 下一期间)
+                    if selected.found and any(
+                        selected.entity_names.get(name) != ctx_entity for name in ctx_names
+                    ):
+                        前缀 += " ".join(ctx_names) + " "
+                        承.append("名称「" + "、".join(ctx_names) + "」")
         if own_p is None and not 非年度 and ctx_period is not None:
             if 相对:
                 没承.append(

@@ -279,3 +279,34 @@ def test_extreme_decimal_is_rejected_before_overflow(sources, value):
     write(doc)
     _, body = api.answer_endpoint({"question": QUESTION})
     assert body["answer"]["refused"] and body["answer"]["value"] is None
+
+
+@pytest.mark.parametrize("prefix", [
+    "乙公司2024年", "乙公司（900888）2024年", "乙公司2024年毛利率40%", "乙公司，2024年",
+])
+def test_cross_source_alias_cannot_be_laundered_by_inheriting_the_code(sources, prefix):
+    write, synthetic = sources
+    write(sample())
+    write({"entities": [{"short_name": "乙公司", "stock_code": "900888"}],
+           "rows": []}, "other", directory=synthetic)
+    text = prefix + "，毛利率40%，毛利率60%，甲公司2024年毛利率40%，毛利率40%"
+    claims = api.verify_endpoint({"text": text})[1]["report"]["claims"]
+    for claim in claims[-4:-2]:
+        assert claim["verdict"] == "NOT_COVERED"
+        assert "冲突" in claim["reason"]
+        assert claim["answer"]["value"] is None
+        assert "source_pdf_sha256" not in claim["answer"]["evidence"]
+    explicit, inherited = claims[-2:]
+    assert explicit["verdict"] == inherited["verdict"] == "CONSISTENT"
+    assert inherited["asked"] == "900888 2024年 毛利率40%"
+
+
+def test_recheck_alias_again_when_a_following_year_changes_the_source(sources):
+    write, synthetic = sources
+    write(sample())
+    write({"entities": [{"short_name": "乙公司", "stock_code": "900888"}],
+           "rows": [dict(ROW, fiscal_year=2023)]}, "other", directory=synthetic)
+    text = "乙公司2023年毛利率40%，2024年毛利率40%，2023年毛利率40%"
+    previous, wrong, restored = api.verify_endpoint({"text": text})[1]["report"]["claims"]
+    assert previous["verdict"] == restored["verdict"] == "CONSISTENT"
+    assert wrong["verdict"] == "NOT_COVERED" and "冲突" in wrong["reason"]
