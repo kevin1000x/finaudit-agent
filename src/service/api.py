@@ -418,9 +418,18 @@ def _verify(payload, progress=None) -> tuple:
     return 200, body
 
 
+def _metric_catalog() -> list[dict]:
+    """列的是已登记口径。是否有足够的已核字段，仍需提交后经取数与执行闸门判断。"""
+    return [
+        {"id": key, "name": metric.display_name, "version": metric.version,
+         "aliases": list(metric.aliases)}
+        for key, metric in sorted(_registry().definitions.items())
+    ]
+
+
 def coverage_endpoint() -> tuple:
     """`GET /coverage`。**先让人看清能问什么，再让他问。**"""
-    return 200, cov.summary()
+    return 200, dict(cov.summary(), metrics=_metric_catalog())
 
 
 # --------------------------------------------------------------------------

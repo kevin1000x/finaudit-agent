@@ -195,3 +195,28 @@ def test_non_streaming_verify_has_the_same_indexed_evidence_as_the_workbench():
     first, gap, last = expected["evidence"]
     assert gap is None
     assert first in expected["page"] and last in expected["page"]
+
+
+def test_formal_coverage_offers_the_same_optional_definitions_without_running_queries(monkeypatch):
+    monkeypatch.setattr(api, "_provider", lambda: pytest.fail("目录不调用模型"))
+    monkeypatch.setattr(api, "_pick_source", lambda: pytest.fail("目录不查询具体指标"))
+    original = api.cov.summary()
+    status, body = api.coverage_endpoint()
+    assert status == 200 and {k: body[k] for k in original} == original
+    entries = body["metrics"]
+    assert entries and entries == json.loads(request("/metrics")[2])
+    registry = api._registry()
+    assert {entry["id"] for entry in entries} == set(registry.definitions)
+    for entry in entries:
+        assert set(entry) == {"id", "name", "version", "aliases"}
+        for name in (entry["name"], *entry["aliases"]):
+            assert registry.by_alias[name] == entry["id"]
+
+
+def test_catalog_does_not_expose_mutable_registry_state():
+    first = api.coverage_endpoint()[1]["metrics"]
+    first[0]["aliases"].append("fake-alias")
+    first[0]["name"] = "fake-name"
+    second = api.coverage_endpoint()[1]["metrics"]
+    assert "fake-alias" not in second[0]["aliases"]
+    assert second[0]["name"] != "fake-name"

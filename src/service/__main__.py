@@ -59,12 +59,7 @@ class Demo(BaseHTTPRequestHandler):
             return
         if self.path == "/metrics":
             if self._authorized():
-                # 仅公开注册表中的名称与版本。能否计算仍由用户提交后的取数闸门决定。
-                self._json(200, [
-                    {"id": key, "name": metric.display_name, "version": metric.version,
-                     "aliases": list(metric.aliases)}
-                    for key, metric in sorted(api._registry().definitions.items())
-                ])
+                self._json(200, api._metric_catalog())
             return
         asset = {
             "/": ("demo.html", "text/html"),

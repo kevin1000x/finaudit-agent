@@ -6,6 +6,7 @@ const verdicts = {
   NOT_COVERED: "核不了", NOT_CHECKABLE: "不是可核声明", CONSISTENT: "一致",
 };
 let maxBytes;
+let catalog;
 let pending;
 let copySequence = 0;
 
@@ -106,6 +107,7 @@ async function coverage(event) {
         $("synthetic").append(node("span", "合成 " + row.stock_code + " · " + year));
       }
     }
+    catalog = data.metrics;
     $("catalog").disabled = !$("company").options.length;
     $("notice").textContent = data.notice;
     $("auth").hidden = true;
@@ -148,7 +150,7 @@ function renderMetrics(entries) {
 $("catalog").onclick = async () => {
   $("catalog").disabled = true;
   try {
-    const entries = await (await request("/metrics")).json();
+    const entries = catalog ?? await (await request("/metrics")).json();
     $("find").value = "";
     $("find").oninput = () => renderMetrics(entries);
     renderMetrics(entries);
