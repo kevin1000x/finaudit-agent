@@ -32,7 +32,7 @@ def request_http(monkeypatch):
     monkeypatch.setattr(api, "_provider", lambda: None)
 
     def request(method, path, *, body=b"", headers=None, token="", timeout=False):
-        lines = [f"{method} {path} HTTP/1.1", "Host: localhost"]
+        lines = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1:8100", "Content-Type: application/json"]
         lines += headers if headers is not None else [f"Content-Length: {len(body)}"]
         wire = Wire(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
         reads = []
@@ -50,7 +50,12 @@ def request_http(monkeypatch):
 
         monkeypatch.setattr(http.server, "HTTPServer", server)
         monkeypatch.setenv(api.TOKEN_ENV, token)
-        api.serve(host="127.0.0.1", port=8100)
+        if path == "/verify/stream":
+            from service.__main__ import Demo
+
+            Demo(wire, ("127.0.0.1", 1), SimpleNamespace(server_port=8100))
+        else:
+            api.serve(host="127.0.0.1", port=8100)
         response = HTTPResponse(Wire(bytes(wire.sent)))
         response.begin()
         data = response.read()
@@ -86,6 +91,7 @@ def test_unknown_routes_stop_before_body_or_model(request_http, monkeypatch, met
     assert not reads and headers["Cache-Control"] == "no-store"
 
 
+@pytest.mark.parametrize("path", ["/verify", "/verify/stream"])
 @pytest.mark.parametrize(("headers", "expected"), [
     ([], 411),
     (["Transfer-Encoding: chunked"], 400),
@@ -99,12 +105,13 @@ def test_unknown_routes_stop_before_body_or_model(request_http, monkeypatch, met
     (["Content-Length: 999999"], 413),
     (["Content-Length: " + "9" * 5000], 413),
 ])
-def test_bad_body_size_is_rejected_before_read(request_http, headers, expected):
-    status, data, reads, out = request_http("POST", "/verify", body=b"{}", headers=headers)
+def test_bad_body_size_is_rejected_before_read(request_http, path, headers, expected):
+    status, data, reads, out = request_http("POST", path, body=b"{}", headers=headers)
     assert status == expected and data["detail"]
     assert not reads and out["Cache-Control"] == "no-store"
 
 
+@pytest.mark.parametrize("path", ["/answer", "/verify/stream"])
 @pytest.mark.parametrize(("body", "extra", "timeout", "expected"), [
     (b'{"question":"valid prefix"}', 1, False, 400),
     (b'{"question":"text"}', 0, True, 408),
@@ -113,11 +120,14 @@ def test_bad_body_size_is_rejected_before_read(request_http, headers, expected):
     (b'{"question":"first","question":"second"}', 0, False, 400),
     (b'{"question":', 0, False, 400),
 ])
-def test_bad_body_not_dispatched(request_http, monkeypatch, body, extra, timeout, expected):
+def test_bad_body_not_dispatched(request_http, monkeypatch, path, body, extra, timeout, expected):
     monkeypatch.setattr(api, "answer_endpoint", lambda *_: pytest.fail("非法请求不应进入问答"))
+    monkeypatch.setattr(api, "_verify", lambda *_: pytest.fail("非法请求不应开始核查"))
+    if path == "/verify/stream":
+        body = body.replace(b'"question"', b'"text"')
     length = len(body) + extra
     status, data, reads, _ = request_http(
-        "POST", "/answer", body=body, headers=[f"Content-Length: {length}"], timeout=timeout,
+        "POST", path, body=body, headers=[f"Content-Length: {length}"], timeout=timeout,
     )
     assert status == expected and data["detail"]
     assert reads == [length]

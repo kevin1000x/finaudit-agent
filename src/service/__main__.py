@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from . import api
+from ._body import read_json
 
 
 class Demo(BaseHTTPRequestHandler):
@@ -84,14 +85,9 @@ class Demo(BaseHTTPRequestHandler):
             return self._json(404, {"detail": "没有这个端点。"})
         if self.headers.get_content_type() != "application/json":
             return self._json(415, {"detail": "只接收 JSON。"})
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            # JSON 的 Unicode 转义会放大请求，解码后的上限仍由核查入口执行。
-            if not 0 < length <= api.MAX_VERIFY_BYTES * 6 + 128:
-                return self._json(413, {"detail": "请求体为空或过长。"})
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, RecursionError):
-            return self._json(400, {"detail": "请求体不是合法 JSON。"})
+        status, payload = read_json(self.headers, self.rfile, api.MAX_VERIFY_BYTES)
+        if status != 200:
+            return self._json(status, payload)
 
         def emit(event):
             self.wfile.write((json.dumps(event) + "\n").encode("ascii"))
