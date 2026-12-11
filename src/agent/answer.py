@@ -324,7 +324,7 @@ class FixtureSource:
                     continue
                 if _matches_location(field_name, where, rows[0], year):
                     self._provenance[field_name] = {
-                        "page": where["page"], "column_header": where["column_header"],
+                        k: where[k] for k in ("page", "column_header", "cell_state") if k in where
                     }
         self._select(stock_code, fiscal_year)
 
@@ -508,7 +508,7 @@ class Answer:
     gate: str = "not_reached"
     #: `D-038 G1` / `G2`：字段路径 → 这次真正读到的取值（字符串化，`None` 表示缺失）
     inputs: dict = field(default_factory=dict)
-    #: 字段路径 → `{page, column_header}`：`inputs` 里的数在年报第几页、哪一列。
+    #: 字段路径 → 年报页码、列头和原件已记录的单元格状态。
     #: 只有真实年报有；合成夹具没有 PDF，这里是空的（见 `FixtureSource.provenance`）。
     provenance: dict = field(default_factory=dict)
     #: `D-038 G3`：`{"metric_count", "names", "sha256"}`，只在「说没有这个指标」时带
@@ -1043,6 +1043,8 @@ def _input_lines(defn, inputs: dict, provenance: dict | None = None) -> list:
             if where.get("column_header"):
                 出处 += "「" + str(where["column_header"]) + "」列"
             out.extend(wrap(出处, indent="        "))
+            if where.get("cell_state") == CellState.EMPTY_CELL.name:
+                out.extend(wrap("年报列有该行，金额栏为空，本次按 0 计算。", indent="        "))
     return out
 
 

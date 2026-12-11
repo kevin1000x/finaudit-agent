@@ -164,3 +164,39 @@ def test_matching_annual_column_is_still_accepted(check_export, header):
     doc, run = check_export
     doc["provenance"]["is.operating_cost"]["column_header"] = header
     assert not run("毛利率").refused
+
+
+@pytest.mark.parametrize(("code", "year", "count"), [("600519", 2023, 4), ("600309", 2019, 3)])
+def test_empty_cells_are_identifiable_in_each_evidence_page(code, year, count):
+    raw = (ROOT / "data" / "extracted" / f"{code}_{year}.yaml").read_bytes()
+    locations = yaml.safe_load(raw)["provenance"]
+    question = f"{code} {year}年有息负债率"
+    _, body = api.answer_endpoint({"question": question})
+    answer = body["answer"]
+    assert not answer["refused"]
+    for key, where in answer["provenance"].items():
+        assert where["cell_state"] == locations[key]["cell_state"]
+    assert body["page"].count("金额栏为空") == count
+
+    _, result = api.verify_endpoint({"text": f"{question}1%，毛利率91.96%"})
+    debt, margin = result["evidence"]
+    assert debt.count("金额栏为空") == count and "金额栏为空" not in margin
+    assert result["report"]["claims"][0]["answer"]["provenance"] == answer["provenance"]
+
+
+@pytest.mark.parametrize("state", ["VALUE_PRESENT", None])
+def test_do_not_infer_an_empty_cell_from_zero_alone(check_export, state):
+    from agent.answer import render_answer
+
+    doc, run = check_export
+    key = "bs.bonds_payable"
+    location = doc["provenance"][key]
+    if state:
+        location["cell_state"] = state
+    else:
+        del location["cell_state"]
+    answer = run("有息负债率")
+    assert not answer.refused
+    assert answer.provenance[key].get("cell_state") == state
+    definition = api._registry().definitions[answer.metric_id]
+    assert render_answer(answer, definition).count("金额栏为空") == 3
