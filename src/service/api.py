@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT / "src") not in sys.path:  # pragma: no cover - 部署环境各不相同
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from agent.answer import FixtureSource, answer_question, render_answer  # noqa: E402
+from agent.answer import answer_question, render_answer  # noqa: E402
 from agent.verify import read_input, render_report  # noqa: E402
 from semantic_layer.__main__ import _flag_descriptions  # noqa: E402
 from semantic_layer.resolve import Registry  # noqa: E402
@@ -175,10 +175,8 @@ def _flags():
     return _flag_descriptions(REPO_ROOT / "metrics")
 
 
-@lru_cache(maxsize=None)
-def _source(path_str: str):
-    """一份数据源。按路径缓存，**内容只读**。"""
-    return FixtureSource(Path(path_str))
+# 覆盖清单与核查服务应复用同一批只读快照，保留原有清缓存入口。
+_source = cov.read_source
 
 
 class _NoRow:
@@ -189,8 +187,9 @@ class _NoRow:
     说的是「查过这几份，都没有这一行」—— 一句能被核对的实话。
     """
 
-    def __init__(self, sources, stock_code, fiscal_year):
+    def __init__(self, sources, stock_code, fiscal_year, *, conflict=False):
         self._sources = sources
+        self.conflict = conflict
         self.stock_code = None if stock_code is None else str(stock_code)
         self.fiscal_year = fiscal_year
         self.row: dict = {}
@@ -198,6 +197,9 @@ class _NoRow:
 
     @property
     def batch_id(self) -> str:
+        if self.conflict:
+            refs = "、".join(sorted(f"{s.fixture_id}@{s.sha256[:12]}" for s in self._sources))
+            return f"数据源冲突：{refs}，{self.stock_code}/{self.fiscal_year}"
         names = "、".join(s.fixture_id for s in self._sources) or "（一份都没有）"
         return (
             "查过的数据源：" + names
@@ -217,13 +219,11 @@ class _Sources:
     在**服务**里不成立 —— 每次请求只问一家公司一年，
     「哪一份有这一行」是确定的，不需要谁去挑。
 
-    这个类今天只带一份文件（真实抽取结果还没落盘，见 `N-61`），
-    但它必须现在就写对：`data/extracted/` 里放进第一个文件的那一刻，
-    「只允许一份」的写法会当场把服务弄坏，而那时没人会想到是这里。
+    同一主体和年度有重复记录时拒答，不让文件名顺序决定答案。
     """
 
     def __init__(self, paths):
-        self._sources = tuple(_source(str(p)) for p in paths)
+        self._sources = cov.sources(paths)
         self.stock_code = None
         self.fiscal_year = None
         self.row: dict = {}
@@ -237,6 +237,7 @@ class _Sources:
         natures: dict = {}
         冲突: set = set()
         for src in self._sources:
+            冲突.update(src.ambiguous_names)
             src_natures = getattr(src, "entity_natures", None) or {}
             for 名, 码 in (getattr(src, "entity_names", None) or {}).items():
                 if 名 in names and names[名] != 码:
@@ -278,26 +279,20 @@ class _Sources:
 
         ⇒ 都没有就返回一个**说清「查了哪几份、都没有」**的空位。
         """
-        for s in self._sources:
-            got = s.at(stock_code, fiscal_year)
-            if got.found:
-                return got
+        key = str(stock_code), int(fiscal_year)
+        matches = [s for s in self._sources if key in s.row_keys]
+        if len(matches) > 1:
+            return _NoRow(matches, stock_code, fiscal_year, conflict=True)
+        if matches:
+            return matches[0].at(*key)
         return _NoRow(self._sources, stock_code, fiscal_year)
 
     def by_field(self, path):  # pragma: no cover - 未定位时不会被取数
         return None
 
 
-def _paths() -> list:
-    files: list = []
-    for _, directory in cov.SOURCE_DIRS:
-        if directory.is_dir():
-            files.extend(sorted(directory.glob("*.yaml")))
-    return files
-
-
 def _pick_source():
-    paths = _paths()
+    paths = cov.source_paths()
     return _Sources(paths) if paths else None
 
 
@@ -342,7 +337,7 @@ def answer_endpoint(payload) -> tuple:
     # 拒答理由是「数据源里没这一行」时，补一句**覆盖面**的话 ——
     # 「我们没有这家公司」与「这家公司没有这个指标」是两件事（见 `coverage.why_not`）。
     refusal = answer.refusal or {}
-    if refusal.get("code") == "UNAVAILABLE":
+    if refusal.get("code") == "UNAVAILABLE" and refusal.get("source") == "answer:数据源":
         body["coverage_note"] = cov.why_not(answer.entity, answer.period)
     # 「配了模型、这次没接通」与「本来就没配模型」会给出**一模一样的拒答**，
     # 而那两件事对复核者不是一回事 —— 不说，同一个问题两次不同结果就无从解释。

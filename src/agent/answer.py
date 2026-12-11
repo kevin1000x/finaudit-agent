@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -123,8 +125,7 @@ def _as_number(value):
     第一次拿真实数据问「600519 2023 年的资产负债率」当场
     `TypeError: '<=' not supported between instances of 'str' and 'int'`。
 
-    ⚠️ **只对 `kind: real` 生效。** 合成夹具的值本来就是数，一个字节都不动 ——
-    frozen-01 的基线哈希不能因为这个改动而变（`D-012`）。
+    解析带引号的数字与认定真实出处分开。合成夹具已有的数字原样保留（`D-012`）。
     """
     if not isinstance(value, str):
         return value
@@ -151,32 +152,57 @@ def _plain_full_name(value):
     return text or None
 
 
-class FixtureSource:
-    """一份合成夹具里的一行。接上 `evaluate_formula`，不改那个求值器。"""
+def _row_key(row):
+    """拒绝布尔值、浮点数等可被 int() 强转到别的年度的键。"""
+    if not isinstance(row, dict):
+        return None
+    code, year = str(row.get("stock_code")), str(row.get("fiscal_year"))
+    if re.fullmatch("[0-9]{6}", code) and re.fullmatch("[0-9]{4}", year):
+        return code, int(year)
+    return None
 
-    def __init__(self, path, stock_code=None, fiscal_year=None, _raw=None):
+
+class FixtureSource:
+    """只读文件快照。选行不重读、重算哈希或重解 YAML。"""
+
+    def __init__(self, path, stock_code=None, fiscal_year=None, *, allow_real=True):
         import yaml
 
         self.path = Path(path)
-        # `_raw` 只由 `at()` 传：换一行取数时**沿用已经读进来的那份字节**。
-        # 再读一次的代价不是性能，是**出处哈希会静默换成另一个值** ——
-        # 两次读之间文件若被改动，`batch_id` 指的就不是同一份夹具了。
-        raw_bytes = self.path.read_bytes() if _raw is None else _raw
-        self._raw = raw_bytes
-        self.sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        data = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
-        meta = data.get("meta") or {}
-        self.fixture_id = meta.get("fixture_id") or self.path.stem
-        # `kind: real` 是真实年报抽取结果（`extractor export` 的产物，见 `N-61`）。
-        # 🔴 **默认是合成**：认不出来就当合成处理。
-        # 两个方向的错不是一回事 —— 把真实数据说成合成，代价是保守；
-        # 把合成数据说成真实，是这个项目最不能犯的错（`D-010`）。
-        # 还要求 `source_pdf_sha256` 在场且是 64 位十六进制：光写一个 `kind: real`
-        # 不足以自称年报原文，得给得出那份 PDF 的指纹。
-        pdf_sha = str(meta.get("source_pdf_sha256") or "")
-        self.is_real = meta.get("kind") == "real" and len(pdf_sha) == 64
-        self.source_pdf_sha256 = pdf_sha if self.is_real else None
-        self.short_name = meta.get("short_name") if self.is_real else None
+        self._raw = self.path.read_bytes()
+        self.sha256 = hashlib.sha256(self._raw).hexdigest()
+        data = yaml.safe_load(self._raw.decode("utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
+            raise ValueError("数据源和 meta 须为映射")
+        meta = data.get("meta", {})
+        self.fixture_id = str(meta.get("fixture_id") or self.path.stem)
+        # 先索引所有可定位的行。即使值相同，也不能为同一个主体和年度挑出处。
+        rows = data.get("rows", [])
+        if not isinstance(rows, list):
+            raise ValueError("数据源 rows 须为列表")
+        self._rows = {}
+        conflicts = set()
+        for row in rows:
+            key = _row_key(row)
+            if key is None:
+                continue
+            code, year = key
+            if (key in self._rows
+                    or str(meta.get("stock_code", code)) != code
+                    or str(meta.get("fiscal_year", year)) != str(year)):
+                conflicts.add(key)
+            self._rows[key] = row
+        self.conflicts = frozenset(conflicts)
+        self.row_keys = tuple(self._rows)
+
+        # 目录只能降低可信度。格式检查不替代导出时对照年报原件的哈希校验。
+        digest = meta.get("source_pdf_sha256")
+        self.is_real = (
+            allow_real and not conflicts and meta.get("kind") == "real"
+            and isinstance(digest, str) and re.fullmatch("[a-fA-F0-9]{64}", digest) is not None
+        )
+        self.source_pdf_sha256 = digest if self.is_real else None
+        self.short_name = str(meta.get("short_name") or "") if self.is_real else None
         # 简称 → 六位代码。**这是给解析用的，与 `coverage` 的显示决定刻意不同**：
         # `coverage.py` 不显示合成公司的简称（免得有人去搜一家不存在的公司），
         # 但用户自己打出「华鑫科技」时，认出来、并在页面上明确标成合成夹具，
@@ -195,9 +221,13 @@ class FixtureSource:
         #: 就重新变得不可证伪，`G4` 的全部作用就没了。
         #: **列出来，但标明哪几个是虚构的**：两个目的同时满足，
         #: 且与 `coverage` 的 `notice` 字段是同一条 `D-010` 纪律。
-        self.entity_natures: dict = {}
-        self.entity_names: dict = {}
-        for ent in data.get("entities") or []:
+        names = {}
+        ambiguous = set()
+        entities = data.get("entities", [])
+        entries = list(entities) if isinstance(entities, list) else []
+        if not self.conflicts:
+            entries.append(meta)
+        for ent in entries:
             # ⚠️ 不假设它是 mapping。数据文件写歪一行（`- 华鑫科技` 而不是
             #    `- {short_name: …}`），旧写法在 `ent.get` 上抛 `AttributeError`，
             #    而这个构造发生在**每次请求**的路径上 ⇒ 一路穿出去就是 5xx。
@@ -213,50 +243,45 @@ class FixtureSource:
             #    登记之后由 `_match_entities` 既有的「取更长的那个命中」自动压过简称，
             #    不需要新逻辑。
             for 名 in (ent.get("short_name"), _plain_full_name(ent.get("full_name"))):
-                if 名 and 码:
-                    self.entity_names[str(名)] = str(码)
-                    # 与 `coverage._scan` 同一条判据：`nature` 以文件自己的
-                    # `meta.kind` 为准（`self.is_real` 据此算好，含 PDF 指纹校验）。
-                    self.entity_natures[str(名)] = "real" if self.is_real else "synthetic"
-        if meta.get("stock_code"):
-            for 名 in (meta.get("short_name"), _plain_full_name(meta.get("full_name"))):
-                if 名:
-                    self.entity_names[str(名)] = str(meta["stock_code"])
-                    self.entity_natures[str(名)] = "real" if self.is_real else "synthetic"
+                if not 名 or not re.fullmatch("[0-9]{6}", str(码)):
+                    continue
+                if str(名) in names and names[str(名)] != str(码):
+                    ambiguous.add(str(名))
+                names[str(名)] = str(码)
+        self.ambiguous_names = frozenset(ambiguous)
+        self._names = {name: code for name, code in names.items() if name not in ambiguous}
 
+        # 单文件只有一行才能把页码映射到字段。布尔值不能当作页码 1。
+        self._provenance = {}
+        locations = data.get("provenance")
+        if self.is_real and len(rows) == 1 and isinstance(locations, dict):
+            for field_name, where in locations.items():
+                if not isinstance(where, dict):
+                    continue
+                page, column = where.get("page"), where.get("column_header")
+                if type(page) is int and page > 0 and isinstance(column, str) and column.strip():
+                    self._provenance[field_name] = {"page": page, "column_header": column}
+        self._select(stock_code, fiscal_year)
+
+    def _select(self, stock_code, fiscal_year):
         self.stock_code = None if stock_code is None else str(stock_code)
         self.fiscal_year = None if fiscal_year is None else int(fiscal_year)
-        rows = [
-            r
-            for r in (data.get("rows") or [])
-            if self.stock_code is not None
-            and str(r.get("stock_code")) == self.stock_code
-            and int(r.get("fiscal_year", -1)) == self.fiscal_year
-        ]
-        self.row: dict = dict(rows[0]) if rows else {}
-        if self.is_real:
-            self.row = {k: _as_number(v) for k, v in self.row.items()}
-        self.found = bool(rows)
-        #: 字段 → `{page, column_header}`：这个数在年报第几页、哪一列（`D-003`）。
-        #: 🔴 只有真实年报有，且只认**单行**的文件：`provenance` 按字段登记、不分行，
-        #:    多于一行时分不清这一页属于哪一行 —— 宁可不印，不印一个张冠李戴的页码。
-        self.provenance: dict = {}
-        if self.is_real and self.found and len(data.get("rows") or []) == 1:
-            for path, where in (data.get("provenance") or {}).items():
-                if isinstance(where, dict) and isinstance(where.get("page"), int):
-                    self.provenance[str(path)] = {
-                        "page": where["page"],
-                        "column_header": str(where.get("column_header") or ""),
-                    }
+        key = self.stock_code, self.fiscal_year
+        self.conflict = key in self.conflicts
+        self.found = key in self._rows and not self.conflict
+        self.entity_names = dict(self._names)
+        self.entity_natures = dict.fromkeys(self._names, "real" if self.is_real else "synthetic")
+        self.provenance = deepcopy(self._provenance) if self.found else {}
+        self.row = deepcopy(self._rows[key]) if self.found else {}
+        for name, value in self.row.items():
+            if isinstance(name, str) and "." in name:
+                self.row[name] = _as_number(value)
 
     def at(self, stock_code, fiscal_year) -> "FixtureSource":
-        """同一份夹具，换一行。**沿用同一份字节**，不重新读盘。
-
-        2026-09-05 修：此前这里新建一个 `FixtureSource`，构造函数又读了一遍文件 ——
-        注释写的「文件只读一次」当时是假的，且两次读之间文件被改动的话，
-        证据链里那个出处哈希会**静默**换成另一个值。
-        """
-        return FixtureSource(self.path, stock_code, fiscal_year, _raw=self._raw)
+        """只共享私有快照。对外的行、名称表和页码均为独立副本。"""
+        selected = copy(self)
+        selected._select(stock_code, fiscal_year)
+        return selected
 
     @property
     def batch_id(self) -> str:
@@ -266,6 +291,8 @@ class FixtureSource:
         复核者拿这一行能做的事是「去巨潮下同一份年报，算 SHA-256，对得上」——
         那是这条证据链里唯一一处能脱离本仓库独立验证的锚点。
         """
+        if self.conflict:
+            return f"数据源冲突：{self.fixture_id}@{self.sha256[:12]}，{self.stock_code}/{self.fiscal_year}"
         if self.is_real:
             # 🔴 **这一行没取到时，绝不能报出这份文件的公司名与 PDF 指纹。**
             #
@@ -682,7 +709,8 @@ def answer_question(
 
     # 意图解析成功之后才知道取哪一行。**夹具文件只读一次**（`source.at`），
     # 所以在此之前 `data_source` 已经能说清「是哪一份夹具」—— 不留空。
-    if source is not None and source.stock_code is None:
+    # 即使传来的是已选行的副本，也重新从快照定位，避免把其他公司或改过的数带进来。
+    if source is not None and (source.stock_code is None or isinstance(source, FixtureSource)):
         source = source.at(intent.entity, intent.period)
         base["data_source"] = source.batch_id
 
@@ -697,6 +725,17 @@ def answer_question(
     if isinstance(defn, Refusal):
         return _refused(intent, digest, defn, dict(base), "not_reached")
     base["metric_definition_version"] = defn.version
+
+    if getattr(source, "conflict", False):
+        return _refused(
+            intent, digest,
+            Refusal(
+                RefusalCode.UNAVAILABLE,
+                f"{intent.entity} 的 {intent.period} 年数据有重复记录或与来源标注冲突，无法确认唯一出处。",
+                metric_id=defn.metric_id, source="answer:数据源冲突",
+            ),
+            dict(base), "not_reached",
+        )
 
     if source is None or not source.found:
         return _refused(
@@ -714,7 +753,8 @@ def answer_question(
     # 拒答条件走 `dsl` 树；**公式里的字段引用也包成 `dsl.FieldRef` 一并过闸** ——
     # 否则「授权命名空间」与「字段已声明」这两道就只管条件不管公式，那是个洞。
     trees = [dsl.parse_condition(c.expr).tree for c in defn.undefined_conditions if c.expr]
-    trees += [dsl.FieldRef(p) for p in _formula_field_refs(defn)]
+    formula_fields = _formula_field_refs(defn)
+    trees += [dsl.FieldRef(p) for p in formula_fields]
     # 🔴 **可比性标记的 trigger 也要过闸。** `active_flags()` 会 `dsl.evaluate`
     # 每一条 trigger —— 漏掉它们，闸门声称的「单调前置」在这条分支上不成立。
     # 2026-09-04 独立复核实测：同一个未声明字段，单独送闸门被拒，
@@ -736,6 +776,19 @@ def answer_question(
     if blocked is not None:
         return _refused(intent, digest, blocked, dict(base), "refused")
 
+    # 在拒答条件拿字段与数值比较前，排除损坏的财务数字。缺失仍交给定义处理。
+    for path in formula_fields:
+        value = source.row.get(path)
+        if value is not None and (
+            type(value) not in (int, float, Decimal) or not Decimal(str(value)).is_finite()
+        ):
+            return _refused(
+                intent, digest,
+                Refusal(RefusalCode.UNAVAILABLE, f"数据源字段 {path} 不是有效的财务数字。",
+                        metric_id=defn.metric_id, source="answer:字段值"),
+                dict(base), "passed",
+            )
+
     # ── 口径层：这份定义自己声明的拒答条件 ────────────────────────
     hit = evaluate_refusal(defn, source.row)
     if isinstance(hit, Refusal):
@@ -745,6 +798,16 @@ def answer_question(
         return _refused(
             intent, digest, hit, dict(base), "passed",
             inputs=_condition_inputs(defn, hit, source.row),
+        )
+
+    if getattr(source, "is_real", False) and any(
+        path not in source.provenance for path in formula_fields
+    ):
+        return _refused(
+            intent, digest,
+            Refusal(RefusalCode.UNAVAILABLE, "取数字段缺少有效的年报页码或列头，无法独立复核。",
+                    metric_id=defn.metric_id, source="answer:取数出处"),
+            dict(base), "passed",
         )
 
     # ── 计算：唯一入口，无条件先过闸门 ────────────────────────────
@@ -764,7 +827,7 @@ def answer_question(
     #    H2 第一轮 5 道计算题**全部**判「无法判断」，理由逐字是：
     #    「执行哈希能标识一次执行，不能代替计算输入」。
     #    ⇒ 现在它是 `Answer` 的字段，`render_answer` 会把它印在正文里。
-    inputs = {p: _shown(source.row.get(p)) for p in sorted(_formula_field_refs(defn))}
+    inputs = {p: _shown(source.row.get(p)) for p in sorted(formula_fields)}
     # 这几个数在年报第几页、哪一列。**不进下面那个哈希** —— 出处不改变算出来的数，
     # 而执行哈希的定义（`D-038`）是「这一次拿什么算出了什么」。
     出处 = getattr(source, "provenance", None) or {}
@@ -778,7 +841,7 @@ def answer_question(
                 "metric_version": defn.version,
                 "formula": " ".join(str(defn.formula).split()),
                 "data_source": source.batch_id,
-                "inputs": {p: str(source.row.get(p)) for p in sorted(_formula_field_refs(defn))},
+                "inputs": {p: str(source.row.get(p)) for p in sorted(formula_fields)},
                 "value": str(value),
             },
             ensure_ascii=False, sort_keys=True,
