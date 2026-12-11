@@ -173,14 +173,13 @@ def _provider():
     return model.provider_from_env()
 
 
-@lru_cache(maxsize=1)
-def _aliases() -> tuple:
+def _aliases(registry: Registry | None = None) -> tuple:
     """给模型看的候选清单。
 
     🔴 **与 `parse_intent` 用来校验的是同一张表**（都来自 `_registry().by_alias`）。
     另抄一份给模型看，两份就会分叉，而那时模型会被要求去挑一条不存在的东西。
     """
-    return tuple(sorted(_registry().by_alias))
+    return tuple(sorted((registry or _registry()).by_alias))
 
 
 def _flags(registry: Registry | None = None):
@@ -188,8 +187,9 @@ def _flags(registry: Registry | None = None):
     return (registry or _registry()).vocabulary.descriptions
 
 
-# 释义和注册表共享一份快照，原有的清缓存入口也必须刷新同一份数据。
+# 释义、别名和注册表共享一份快照，原有的清缓存入口也必须刷新同一份数据。
 _flags.cache_clear = _registry.cache_clear
+_aliases.cache_clear = _registry.cache_clear
 _source = cov.read_source
 
 
@@ -341,7 +341,7 @@ def answer_endpoint(payload) -> tuple:
     # **它不知道对面是什么**，也不 import 任何客户端 —— 这条边界是架构本身，
     # 不是风格偏好（`D-001` / `D-003`）。没配模型时 `asker is None`，整条路径离线跑完。
     provider = _provider()
-    asker = model.Asker(provider, _aliases()) if provider is not None else None
+    asker = model.Asker(provider, _aliases(registry)) if provider is not None else None
 
     answer = answer_question(
         " ".join(question.split()), registry, source=_pick_source(), ask_model=asker
@@ -409,7 +409,7 @@ def _verify(payload, progress=None) -> tuple:
         progress("输入已校验，正在核对口径与数据。")
 
     provider = _provider()
-    asker = model.Asker(provider, _aliases()) if provider is not None else None
+    asker = model.Asker(provider, _aliases(registry)) if provider is not None else None
 
     report = read_input(
         text, registry, source=_pick_source(), ask_model=asker

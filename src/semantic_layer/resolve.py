@@ -121,6 +121,8 @@ class Registry:
         by_alias: dict[str, str] = {}
         for path in iter_definition_paths(metrics_dir):
             defn = load_definition(path)
+            if defn.metric_id is not None and not isinstance(defn.metric_id, str):
+                raise ValueError(f"{path}：定义的 metric_id 必须是文本")
             if not defn.metric_id:
                 continue
             if defn.metric_id in definitions:
@@ -169,6 +171,8 @@ class Registry:
         registry = cls.load(metrics_dir)
         if not registry.vocabulary.flags:
             raise ValueError(f"{Path(metrics_dir) / '_flags.yaml'}：缺少受控词表")
+        if not registry.definitions:
+            raise ValueError(f"{metrics_dir}：没有可查询的指标定义")
         return registry
 
     def resolve(self, name: str) -> MetricDefinition | Refusal:

@@ -154,3 +154,31 @@ def test_invalid_definition_cannot_replace_a_value_or_abort_validation(tmp_path,
     path = tmp_path / "bad.yaml"
     path.write_text("metric_id: sample\n" + row, encoding="utf-8")
     assert load_definition(path).parse_error
+
+
+def test_empty_metric_directory_is_not_a_business_refusal(tmp_path, capsys):
+    (tmp_path / "_flags.yaml").write_bytes((METRICS / "_flags.yaml").read_bytes())
+    assert resolve_metric("毛利率", tmp_path).code is RefusalCode.UNAVAILABLE
+    assert main(["resolve", "毛利率", "--metrics-dir", str(tmp_path)]) == 2
+    assert "定义" in capsys.readouterr().err
+
+
+def test_aliases_follow_the_snapshot_after_a_cache_refresh(directory):
+    (directory / "_flags.yaml").write_bytes((METRICS / "_flags.yaml").read_bytes())
+    original = api._registry()
+    assert "毛利润率" in api._aliases()
+    target = directory / "gross_profit_margin.yaml"
+    target.write_text(target.read_text(encoding="utf-8").replace("毛利润率", "新别名"), encoding="utf-8")
+    api._flags.cache_clear()
+    assert "新别名" in api._aliases() and "毛利润率" not in api._aliases()
+    assert "毛利润率" in api._aliases(original)
+    assert "新别名" not in api._aliases(original)
+
+
+@pytest.mark.parametrize("bad_id", ["[]", "[name]", "{a: true}", "3"])
+def test_invalid_metric_ids_do_not_hide_behind_a_valid_alias(directory, bad_id, capsys):
+    (directory / "_flags.yaml").write_bytes((METRICS / "_flags.yaml").read_bytes())
+    (directory / "invalid.yaml").write_text(f"metric_id: {bad_id}\naliases: [错误]\n", encoding="utf-8")
+    assert api.answer_endpoint({"question": QUERY})[0] == 503
+    assert main(["resolve", "毛利率", "--metrics-dir", str(directory)]) == 2
+    assert "定义" in capsys.readouterr().err
