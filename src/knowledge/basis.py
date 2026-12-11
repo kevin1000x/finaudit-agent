@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from semantic_layer.definition import fingerprint
 from semantic_layer.resolve import Refusal, Registry
@@ -17,10 +18,12 @@ _MOF = "中华人民共和国财政部"
 _NOTICE = "公开发行证券的公司信息披露解释性公告第 1 号——非经常性损益"
 _FORMAT = "关于修订印发一般企业财务报表格式的通知（财会〔2018〕15 号）"
 
+_METRICS = Path(__file__).resolve().parents[2] / "metrics"
+# 这里只补充专题词。正式名称、指标 ID 和别名一律查指标注册表。
 _TOPICS = {
-    _NONRECURRING: ("非经常性损益", "扣非归母净利润", "扣非净利润"),
+    _NONRECURRING: ("非经常性损益",),
     _EXPENSE: ("研发费用", "期间费用"),
-    _GROWTH: ("收入准则", "营收增长率", "营业收入同比增长率", "营收同比增长"),
+    _GROWTH: ("收入准则",),
 }
 
 
@@ -73,19 +76,50 @@ _ANALYSIS = {
 }
 
 
+def registered_fingerprint(metric_id: str, version: int) -> str:
+    """静态说明只复核过第 2 版。口径身份以 D-034 指纹表为准。"""
+    table = json.loads((_METRICS / "_fingerprints.json").read_text(encoding="utf-8"))
+    try:
+        record = table["definitions"][metric_id]
+        digest = record["sha256"]
+        recorded_version = record["version"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("口径指纹记录缺失，需重新核对说明") from exc
+    if (type(version) is not int or type(recorded_version) is not int
+            or version != 2 or version != recorded_version
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+        raise ValueError("口径指纹无效或已换版，需重新核对说明")
+    return digest
+
+
+def _mentioned(alias: str, query: str, compact: str) -> bool:
+    if alias.isascii():
+        # 在原文保留单词间的空格，英文标识符不能是另一个 ID 的一部分。
+        return re.search(rf"(?<![A-Za-z0-9_]){re.escape(alias)}(?![A-Za-z0-9_])", query) is not None
+    term = "".join(alias.split())
+    if term.endswith("同比"):
+        # 「收入同比例增长」中的「同比例」表示相同比例。
+        return re.search(re.escape(term) + "(?!例)", compact) is not None
+    return bool(term) and term in compact
+
+
 def explain(query: str, registry: Registry | None = None) -> dict:
     """每次只取一个已编目主题，不用模型补全未收录的依据。"""
     text = "".join(query.split())
-    candidates = [mid for mid, terms in _TOPICS.items()
-                  if text == mid or any(term in text for term in terms)]
+    if registry is None:
+        registry = Registry.load(_METRICS)
+    candidates = {mid for mid, terms in _TOPICS.items() if any(term in text for term in terms)}
+    candidates.update(mid for alias, mid in registry.by_alias.items()
+                      if mid in _TOPICS and _mentioned(alias, query, text))
     if len(candidates) != 1:
         raise LookupError("请指定一个收录主题：非经常性损益、研发费用或收入准则")
-    mid = candidates[0]
-    if registry is None:
-        registry = Registry.load(Path(__file__).resolve().parents[2] / "metrics")
+    mid, = candidates
     definition = registry.resolve(mid)
-    if isinstance(definition, Refusal) or definition.version != 2:
+    if isinstance(definition, Refusal):
         raise ValueError("当前定义无法使用或已换版，需重新核对说明")
+    digest = fingerprint(definition.path)
+    if digest != registered_fingerprint(mid, definition.version):
+        raise ValueError("当前定义与已登记的口径指纹不符，需重新核对说明")
     sources = _sources(mid)
     registered = {(s.name, s.version) for s in definition.standard_basis}
     # 2008 是用于对照的历史版本，不属于当前指标登记的 2023 版。
@@ -93,7 +127,7 @@ def explain(query: str, registry: Registry | None = None) -> dict:
            if s["version"] != "2008"):
         raise ValueError("指标依据已改变，需重新核对说明")
     note = dict(query=query, metric_id=mid, metric_definition_version=definition.version,
-                metric_fingerprint=fingerprint(definition.path), analysis=_ANALYSIS[mid],
+                metric_fingerprint=digest, analysis=_ANALYSIS[mid],
                 data_source=sources)
     return dict(note, execution_hash=execution_hash(note))
 
