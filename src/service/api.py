@@ -399,14 +399,14 @@ def _verify(payload, progress=None) -> tuple:
     )
     if progress:
         progress(f"已按{report.read_as.value}处理，正在生成证据页。")
-    evidence = [] if progress else None
+    evidence = []
     body = {
         "report": report.to_dict(),
         # 逐字是 `render_report()` 的输出。**不另写一版**（`D-032`）。
         "page": render_report(report, _registry(), _flags(), evidence_out=evidence),
     }
-    if evidence is not None:
-        body["evidence"] = evidence
+    # 与原文中的声明顺序一一对应。未产生答案的条目保留 null 占位。
+    body["evidence"] = evidence
     # 与 `/answer` 同一条理由：「配了模型没接通」与「本来就没配模型」
     # 会给出一模一样的结果，而那两件事对复核者不是一回事。
     if asker is not None and asker.error:

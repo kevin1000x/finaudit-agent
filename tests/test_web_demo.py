@@ -139,7 +139,7 @@ def test_stream_matches_claims_to_exact_evidence_including_missing_entries():
     final = json.loads(request("/verify/stream", payload)[2].splitlines()[-1])
     expected = api.verify_endpoint(payload)[1]
     assert final["report"] == expected["report"]
-    assert "evidence" not in expected
+    assert final["evidence"] == expected["evidence"]
     assert len(final["evidence"]) == 3
     assert final["evidence"][1] is None
     for n in (0, 2):
@@ -185,3 +185,13 @@ def test_local_catalog_lists_registry_names_without_contacting_models(monkeypatc
         assert entry["name"] == metric.display_name
         assert entry["version"] == metric.version
         assert entry["aliases"] == list(metric.aliases)
+
+
+def test_non_streaming_verify_has_the_same_indexed_evidence_as_the_workbench():
+    payload = {"text": "600519 2023年毛利率91.96%，表现良好，净利率50.6%"}
+    expected = api.verify_endpoint(payload)[1]
+    streamed = json.loads(request("/verify/stream", payload)[2].splitlines()[-1])
+    assert expected == streamed
+    first, gap, last = expected["evidence"]
+    assert gap is None
+    assert first in expected["page"] and last in expected["page"]

@@ -439,7 +439,7 @@ class Answer:
             "period": self.period,
             "value": None if self.value is None else str(self.value),
             "refused": self.refused,
-            "refusal": dict(self.refusal) if self.refusal else None,
+            "refusal": dict(self.refusal, detail=refusal_reason(self)) if self.refusal else None,
             "flags": list(self.flags),
             "deferred_flags": list(self.deferred_flags),
             "evidence": dict(self.evidence),

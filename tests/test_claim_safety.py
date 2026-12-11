@@ -172,3 +172,44 @@ def test_model_cannot_decide_verdict_by_unit(alias):
 def test_sign_does_not_cross_a_masked_year():
     amount = stated_value("600519 毛利率 - 2023 年 10%")
     assert amount and amount.text == "10%"
+
+
+@pytest.mark.parametrize("title", ["天齐锂业", "人福医药", "万华化学子公司", "元祖股份"])
+def test_company_heading_is_not_a_wrapped_unit(title):
+    report = claims(f"流动比率4.62\n{title}\n毛利率91.96%")
+    assert report[0]["verdict"] == "CONSISTENT"
+    assert report[-1]["verdict"] == "NOT_COVERED"
+
+
+@pytest.mark.parametrize("unit", ["亿人民币", "亿元人民币", "亿左右", "亿元", "亿\n元"])
+def test_amount_remains_scaled_before_qualifier(unit):
+    claim, = claims("营运资金1764.75" + unit)
+    assert claim["verdict"] == "CONSISTENT"
+    assert Decimal(claim["stated_value"]) == Decimal("176475000000")
+
+
+@pytest.mark.parametrize("suffix", ["亿\n美元", "亿 美元", "亿美元", "亿港币", "亿欧元"])
+def test_foreign_currency_is_not_compared_to_yuan(suffix):
+    claim, = claims("营运资金1764.75" + suffix)
+    assert claim["verdict"] == "NOT_COVERED"
+    assert "单位" in claim["reason"]
+
+
+def test_wrapped_comparison_after_multiple():
+    claim, = claims("流动比率4.0倍\n以上")
+    assert claim["verdict"] == "NOT_COVERED"
+
+
+def test_qualified_amount_does_not_become_another_company():
+    _, body = api.verify_endpoint({"text": "贵州茅台 2019 年营运资金600309万左右，毛利率28.0%"})
+    first, second = body["report"]["claims"]
+    assert first["stated_text"] == "600309万"
+    assert second["verdict"] == "NOT_COVERED"
+    assert "600309" not in second["asked"]
+
+
+def test_machine_readable_reason_agrees_with_report_on_field_gaps():
+    _, body = api.verify_endpoint({"text": "600519 2023 年加权平均净资产收益率是多少？"})
+    detail = body["report"]["answer"]["refusal"]["detail"]
+    assert "未核验" in detail
+    assert "公司未披露" not in detail
