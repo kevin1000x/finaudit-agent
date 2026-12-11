@@ -21,7 +21,7 @@
 
 截图取自本地前端显示的离线核查结果。[本地复现](#怎么自己验一遍)无需模型密钥。
 [在线工作台](https://app.rgt7611lab.dpdns.org/#/audit)目前限团队账号登录。
-报告所列准则来自指标定义中预先登记的条款引用；系统未提供准则全文检索。
+报告所列准则来自指标定义中预先登记的条款引用；[离线工具](docs/agent/phase-03/RESULTS.md)可按条号和短语查两份准则原文。
 
 ---
 
@@ -182,7 +182,16 @@ AKShare 只作对照 —— 茅台 2023 的 24 个字段与 AKShare 逐字段比
 ## 怎么自己验一遍
 
 ```bash
-pip install -e .
+python -m pip install -e ".[dev]"
+python -m service                          # 本机核查页，浏览器打开终端显示的地址
+```
+
+[本机复核页](docs/agent/phase-02/WEB.md)可查看处理进度和原文证据，生成只预填输入的复算链接。
+链接包含完整输入，仅分享可公开内容。接收方也需要在本机启动服务。
+
+只用 JSON 接口时，先关闭上面的本机服务，另开终端执行 curl。
+
+```bash
 python -m service.api                      # 监听 8100
 
 curl -X POST localhost:8100/verify \
@@ -206,11 +215,21 @@ python -m eval.verify_run --suite frozen-04  # 核查层评测（frozen-03 已�
 
 ---
 
+## 离线查出处
+
+```bash
+python -m knowledge article 14 43          # 新收入准则衔接规定
+python -m knowledge search 追溯调整法 --standard 28
+python -m knowledge basis 研发费用          # 跨期说明、原文摘录和口径版本
+python -m knowledge.mda data/raw/600519_2023.pdf --query 营业收入变动原因说明
+```
+
+[准则依据与抽检](docs/agent/phase-03/RESULTS.md) · [两份年报的下载地址与段落定位](docs/agent/phase-03/MDA.md) · [图谱必要性对照](docs/agent/phase-03/H3.md)
+
 ## 已知边界
 
 - **覆盖 2 家公司**。这是刻意的取舍，不是待办 —— 见上面「覆盖范围」。
-- **准则检索没做。** 名字里的 `audit` 指的是「可审计」（性质），
-  不是「审计」（业务领域）；本系统不检索会计准则条文。
+- **离线检索限第 14 号、第 28 号准则及三项跨期说明**。核查页不自动检索条文，财务数值仍由指标库和已核验年报计算。
 - **「证据链能让人在 5 分钟内独立复核」这个假设尚未由外部审计背景人士验证。**
   已做的三轮复核者是模型与作者本人 —— 那能说明页面自足性，不说明专业认可。
 - 不收用户上传的财务数据。核查入口只接受一段文字：

@@ -1,7 +1,12 @@
 Third-party notices — finaudit-agent
 ====================================
 
-This repository does not redistribute any third-party corpus or dictionary.
+The files src/knowledge/sources/cas14.txt and cas28.txt contain normalized
+public regulatory texts issued by the Ministry of Finance of the People's
+Republic of China (Accounting Standards for Business Enterprises No. 14,
+2017, and No. 28, 2006). Source URLs, versions and excerpt references
+are listed in docs/agent/phase-03/RESULTS.md. The project does not claim
+authorship of these official documents.
 
 Data
 ----
