@@ -48,6 +48,33 @@ def _denominator(definition: MetricDefinition) -> str | None:
     return None
 
 
+def _explicit(text: str, label: str) -> str | None:
+    # 两边都查，避免把「非流动负债合计」当成「流动负债合计」或漏掉「营业收入净额」。
+    item = re.escape(label)
+    matched = re.search(
+        rf"(?:^|[年度的（(，,])((?:以|用|按|把|将|采用)?{item}(?:为|作为|作|当作)分母)"
+        rf"|(分母(?:为|是|用|取|采用|[:：=]){item})(?=$|[）)。！？?])",
+        text,
+    )
+    return (matched[1] or matched[2]) if matched else None
+
+
+def heading_basis(text: str, registry) -> str | None:
+    """只传递明确的行项目限定，不能把标题里的公司、年份或其他内容重新拼进下一条。"""
+    if not basis_marker(text):
+        return None
+    compact = "".join(text.split())
+    if "分母" not in compact:
+        return "营业总收入"
+    if compact.count("分母") == 1 and "营业总收入" not in compact:
+        for definition in registry.definitions.values():
+            label = _denominator(definition)
+            if label and (phrase := _explicit(compact, label)):
+                return phrase
+    # 未确认的分母保留标记，不猜行名。单独括起后不会与下一段的文字连成合法分母。
+    return "分母"
+
+
 def denominator_conflict(text: str, definition: MetricDefinition) -> str | None:
     if not basis_marker(text):
         return None
@@ -59,12 +86,6 @@ def denominator_conflict(text: str, definition: MetricDefinition) -> str | None:
         return None
     if not label:
         return f"不能从「{definition.display_name}」的登记公式确认题面指定的分母。"
-    # 两边都查，避免把「非流动负债合计」当成「流动负债合计」或漏掉「营业收入净额」。
-    item = re.escape(label)
-    explicit = re.compile(
-        rf"(?:^|[年度的（(，,])(?:以|用|按|把|将|采用)?{item}(?:为|作为|作|当作)分母"
-        rf"|分母(?:为|是|用|取|采用|[:：=]){item}(?=$|[）)。！？?])"
-    )
-    if compact.count("分母") == 1 and explicit.search(compact):
+    if compact.count("分母") == 1 and _explicit(compact, label):
         return None
     return f"「{definition.display_name}」的登记分母是「{label}」。题面指定的分母与它不一致或无法确认。"

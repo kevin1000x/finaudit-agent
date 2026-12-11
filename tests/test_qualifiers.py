@@ -147,3 +147,33 @@ def test_parenthetical_bases_stay_with_the_claim(extra):
 def test_nested_parentheses_may_contain_the_registered_denominator():
     first, second = verify("贵州茅台2023年毛利率91.96%（合并报表（年报），分母为营业收入），流动比率4.62")["claims"]
     assert first["verdict"] == second["verdict"] == "CONSISTENT"
+
+
+@pytest.mark.parametrize("name", ["宁德时代", "五粮液"])
+def test_compatible_basis_heading_cannot_reintroduce_an_unrelated_company(name):
+    _, unknown, following = verify(
+        f"贵州茅台2023年以营业收入为分母，{name}毛利率91.96%，归母净利率50.6%"
+    )["claims"]
+    for claim in (unknown, following):
+        assert claim["verdict"] == "NOT_COVERED"
+        assert claim["answer"]["entity"] != "600519"
+        assert "贵州茅台" not in claim["asked"]
+
+
+def test_compatible_denominator_preserves_only_the_accepted_context():
+    _, first, second = verify(
+        "贵州茅台2023年以营业收入为分母，毛利率91.96%，归母净利率50.6%"
+    )["claims"]
+    assert first["verdict"] == second["verdict"] == "CONSISTENT"
+    assert "以营业收入为分母" in first["asked"]
+    assert "贵州茅台" not in first["asked"]
+    assert first["answer"]["entity"] == "600519"
+
+
+def test_partial_restatement_cannot_override_a_separate_entity_scope():
+    _, first, second, reset = verify(
+        "母公司口径，贵州茅台2023年毛利率91.96%，贵州茅台归母净利率50.6%。"
+        "贵州茅台2023年合并报表毛利率91.96%"
+    )["claims"]
+    assert first["verdict"] == second["verdict"] == "NOT_COVERED"
+    assert reset["verdict"] == "CONSISTENT"

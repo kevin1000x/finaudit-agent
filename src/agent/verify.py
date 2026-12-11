@@ -41,7 +41,7 @@ from enum import Enum
 from semantic_layer.explain import wrap
 
 from .answer import Answer, answer_question, refusal_reason, render_answer
-from .qualifiers import PERIOD_WORDS, basis_marker, period_marker, separate_scope
+from .qualifiers import PERIOD_WORDS, heading_basis, period_marker, separate_scope
 from .quantities import AMOUNT, HEADING_UNIT, SCALE, SPLIT_CURRENCY, UNIT_PATTERN
 from .intent import (
     _AMBIGUOUS_PREFIX,
@@ -722,8 +722,9 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     #: 写下的东西认不出或认不准时是 `_Blocked`，见那个类。
     ctx_entity = None
     ctx_period = None
-    # 独立标题的限定也约束下一条写全公司和年份的声明。沿用标题原文，便于复核。
-    headings = []
+    # 独立标题的限定也约束下一条写全公司和年份的声明。公司和年份始终单独判断。
+    口径限定 = []
+    期间限定 = []
     #: 已经打出去几次问。见 `MAX_CHECKABLE_CLAIMS` 的注释。
     问过 = 0
 
@@ -744,12 +745,11 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         生主体 = _subject_written(seg, registry) if own_e is None else None
         相对 = period_marker(seg)
         范围 = separate_scope(seg)
-        分母 = basis_marker(seg) if stated is None else None
+        分母 = heading_basis(seg, registry) if stated is None else None
 
-        if 范围 or 分母:
-            # 独立标题也可能限定下一句的口径。不能只留下代码，丢掉报表范围或分母。
+        if 范围:
             下一主体 = _Blocked(
-                "前文有「" + (范围 or 分母) + "」限定，请在同一句写明主体、指标和口径"
+                "前文有「" + 范围 + "」限定，请在同一句写明主体、指标和口径"
             )
         elif own_e is AMBIGUOUS:
             下一主体 = _Blocked(
@@ -778,8 +778,8 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             下一期间 = ctx_period
 
         if stated is None:
-            if 范围 or 分母 or 相对 or 非年度:
-                headings.append(seg)
+            口径限定.extend(word for word in (范围, 分母) if word)
+            期间限定.extend(word for word in (相对, 非年度) if word)
             # 这一句不可核，但主体与期间可能就写在它里面，留给后面用。
             ctx_entity, ctx_period = 下一主体, 下一期间
             claims.append(
@@ -837,20 +837,22 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             else:
                 前缀 += str(ctx_period) + "年 "
                 承.append("期间 " + str(ctx_period) + " 年")
-        有标题 = bool(headings)
-        if 有标题:
-            # 同一句同时带有主体与期间也不应冲掉上方的「母公司口径」。
-            前缀 += "，".join(headings) + "，"
-            承.append("前文限定「" + "，".join(headings) + "」")
-            headings.clear()
+        for 限定 in dict.fromkeys(口径限定 + 期间限定):
+            前缀 += "（" + 限定 + "）"
+            承.append("前文限定「" + 限定 + "」")
         asked = (前缀 + seg) if 前缀 else seg
         inherited = "、".join(承) + " 承自前一句" if 承 else None
 
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
         问过 += 1
 
-        if answer.refused and 有标题:
-            下一主体 = _Blocked("前面的口径限定尚未确认，不能沿用该主体直接核查")
+        if answer.refused and 口径限定:
+            下一主体 = 下一期间 = _Blocked("前面的口径限定尚未确认，请同时写明主体和期间")
+        elif 期间限定:
+            # 一年中的季度只影响期间，下一句写明年度仍可以沿用同一家公司。
+            下一期间 = _Blocked("前文期间限定不能直接按本年或期末取数")
+        口径限定.clear()
+        期间限定.clear()
         ctx_entity, ctx_period = 下一主体, 下一期间
 
         verdict, reason = _judge(answer, stated, registry, seg, extra)
