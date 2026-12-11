@@ -31,7 +31,8 @@
 
     .venv/Scripts/python scripts/build_space_payload.py <输出目录>
 
-退出码 0 = 可以推；1 = 有发现，别推。
+请指定全新或空的输出目录，放在 Dockerfile 的 COPY 源目录之外。
+退出码 0 表示已通过扫描。退出码 1 表示组装失败或发现不可公开内容。
 """
 
 from __future__ import annotations
@@ -48,9 +49,8 @@ BS = chr(92)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: 构建残留。**显式剔除**，因为 `.dockerignore` 对上传这件事没有约束力。
-CRUFT_DIRS = ("__pycache__", ".pytest_cache")
-CRUFT_SUFFIXES = (".pyc", ".pyo", ".pyd")
-CRUFT_PATTERNS = ("*.egg-info",)
+CRUFT_DIRS = ("__pycache__", ".pytest_cache", ".venv", ".git")
+CRUFT_SUFFIXES = (".pyc", ".pyo", ".pyd", ".egg-info", ".dist-info")
 
 #: 载荷里必须存在的东西。**层级是承重的**，见抬头第 2 条。
 SHAPE_REQUIRED = (
@@ -91,36 +91,73 @@ def copy_targets(dockerfile: Path | None = None) -> list[str]:
     return out
 
 
-def _is_cruft(path: Path) -> bool:
-    if path.suffix in CRUFT_SUFFIXES:
-        return True
-    parts = set(path.parts)
-    if parts & set(CRUFT_DIRS):
-        return True
-    return any(p.endswith(".egg-info") for p in path.parts)
+def _excluded(name: str) -> str | None:
+    if name in CRUFT_DIRS or name.endswith(CRUFT_SUFFIXES):
+        return "构建残留"
+    name = name.casefold()
+    if (name.endswith(".env") or name == "credentials"
+            or name.startswith((".env.", ".credentials", "credentials."))):
+        return "本地配置"
+    return None
+
+
+def _check_links(path: Path) -> None:
+    # 先查父目录，避免解析 COPY 路径或输出路径时穿过中间的目录链接。
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink():
+            raise ValueError("路径含符号链接：" + str(part))
+
+
+def _entries(directory: Path):
+    """组装和复扫共用。遇到本地目录或链接时只返回该路径，不读取其内容。"""
+    for path in sorted(directory.iterdir()):
+        reason = _excluded(path.name)
+        if path.is_symlink():
+            yield path, "符号链接"
+        elif reason:
+            yield path, reason
+        elif path.is_dir():
+            yield from _entries(path)
+        elif path.is_file():
+            yield path, None
+        else:
+            yield path, "特殊文件"
 
 
 def compose(dest: Path, repo_root: Path | None = None) -> list[Path]:
     """把载荷拼进 `dest`，返回实际写进去的文件清单。"""
-    root = repo_root or REPO_ROOT
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
+    root = (repo_root or REPO_ROOT).absolute()
+    dockerfile = root / "Dockerfile"
+    _check_links(dockerfile)
+    _check_links(dest.absolute())
+    dest = dest.resolve()
+    if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
+        raise ValueError("输出位置须为新目录或空目录：" + str(dest))
 
-    written: list[Path] = []
-    for target in copy_targets(root / "Dockerfile"):
-        src = root / target
-        if not src.exists():
-            raise SystemExit("Dockerfile 里的 COPY 目标不存在：" + target)
-        for f in sorted(p for p in src.rglob("*") if p.is_file()):
-            if _is_cruft(f):
-                continue
-            rel = f.relative_to(root)
-            out = dest / rel
-            out.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(f, out)
-            written.append(rel)
-    return written
+    # 在创建任何文件前检查整个清单。COPY 根路径本身同样受排除规则约束。
+    manifest: list[Path] = []
+    for target in copy_targets(dockerfile):
+        rel = Path(target)
+        if rel.anchor or not rel.parts or ".." in rel.parts or any(map(_excluded, rel.parts)):
+            raise ValueError("COPY 源须为仓库内的可公开子目录：" + target)
+        src = root / rel
+        _check_links(src)
+        if not src.is_dir():
+            raise ValueError("Dockerfile 里的 COPY 源目录不存在：" + target)
+        if dest.is_relative_to(src.resolve()):
+            raise ValueError("输出目录不能在 COPY 范围内：" + target)
+        for f, reason in _entries(src):
+            if reason in ("符号链接", "特殊文件"):
+                raise ValueError(reason + "不能打包：" + str(f.relative_to(root)))
+            if not reason:
+                manifest.append(f.relative_to(root))
+
+    dest.mkdir(parents=True, exist_ok=True)
+    for rel in manifest:
+        out = dest / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / rel, out)
+    return manifest
 
 
 def check_shape(dest: Path) -> list[str]:
@@ -133,7 +170,7 @@ def check_shape(dest: Path) -> list[str]:
 
 
 def sweep(dest: Path) -> list[str]:
-    """七类清扫。返回发现（空 = 可以推）。
+    """检查路径和文件内容。返回发现（空 = 可以推）。
 
     ⚠️ 第 2 类查的是**本机用户名**，不是字面量 `C:/Users`：
     `extractor/export.py` 的注释里就写着 `file://C:/Users/.../`，
@@ -157,14 +194,16 @@ def sweep(dest: Path) -> list[str]:
         else None
     )
 
-    for f in sorted(p for p in dest.rglob("*") if p.is_file()):
+    _check_links(dest.absolute())
+    for f, reason in _entries(dest):
         rel = str(f.relative_to(dest))
-        if _is_cruft(f):
-            findings.append("[构建残留] " + rel)
+        if reason:
+            findings.append("[" + reason + "] " + rel)
             continue
         try:
             text = f.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
+            findings.append("[无法读取文本] " + rel)
             continue
         if KEY_SHAPES.search(text):
             findings.append("[密钥形状] " + rel)
@@ -179,9 +218,10 @@ def sweep(dest: Path) -> list[str]:
         if bad:
             findings.append("[控制字符] " + rel)
 
-    # `source_url` 只允许 null 或 http(s)。`file://` 会把操作者的目录结构公开。
-    for f in sorted((dest / "data").rglob("*.yaml")) if (dest / "data").exists() else []:
-        for line in f.read_text(encoding="utf-8").splitlines():
+        # 只检查已读过的文件，另开一次遍历会绕过上面的链接检查。
+        if f.suffix != ".yaml" or not f.is_relative_to(dest / "data"):
+            continue
+        for line in text.splitlines():
             s = line.strip()
             if s.startswith("source_url:"):
                 v = s[len("source_url:"):].strip()
@@ -210,6 +250,7 @@ def main(argv: list[str]) -> int:
     """
     if len(argv) == 2 and argv[1] in ("-h", "--help"):
         print("用法：" + USAGE)
+        print("请指定位于 COPY 源目录之外的新目录或空目录。")
         print("退出码 0 = 可以推；1 = 有发现，别推；2 = 参数不对，什么都没写。")
         return 0
     if len(argv) != 2 or argv[1].startswith("-"):
@@ -222,10 +263,15 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
         return 2
-    dest = Path(argv[1]).resolve()
-    written = compose(dest)
-
-    problems = check_shape(dest) + sweep(dest)
+    dest = Path(argv[1]).absolute()
+    try:
+        written = compose(dest)
+        # compose 检查符号链接后才可规范化，后续扫描、计量都使用同一实际目录。
+        dest = dest.resolve()
+        problems = check_shape(dest) + sweep(dest)
+    except (ValueError, OSError) as exc:
+        print("载荷组装或检查失败：" + str(exc), file=sys.stderr)
+        return 1
 
     print("载荷：" + str(dest))
     print("  " + str(len(written)) + " 个文件，"
@@ -240,7 +286,7 @@ def main(argv: list[str]) -> int:
         for p in problems:
             print("  " + p)
         return 1
-    print("\n七类清扫全空，层级正确。可以推。")
+    print("\n路径和内容检查通过，层级正确。可以推。")
     return 0
 
 

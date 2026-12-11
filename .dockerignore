@@ -10,14 +10,21 @@ data/cache/
 data/parsed/
 data/results/
 
-# 凭据、环境文件：一个都不进
-.env
-*.env
-.venv/
-**/.credentials*
+# 先开放合成夹具，再对所有 COPY 目录逐一排除本地文件。
+eval/
+!eval/frozen-01/fixtures/
+
+# COPY 的目录内也可能有本地文件。没有 **/ 的规则只在构建上下文根目录生效。
+# .env、*.env、.env.* 及凭据文件在大小写敏感的构建机上也应排除。
+**/*.[eE][nN][vV]
+**/.[eE][nN][vV].*
+**/.venv/
+**/.[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]*
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].*
 
 # 与服务无关的一切
-.git/
+**/.git/
 .github/
 .planning/
 docs/
@@ -26,9 +33,10 @@ references/
 rules/
 scripts/
 tests/
-eval/
-!eval/frozen-01/fixtures/
 **/__pycache__/
-*.pyc
-.pytest_cache/
-*.egg-info/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/.pytest_cache/
+**/*.egg-info/
+**/*.dist-info/

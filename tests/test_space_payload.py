@@ -207,3 +207,114 @@ def test_传一个选项当输出目录必须拒绝且一个字节都不写(tmp_
 def test_用法行只有一份():
     """用法行从模块 docstring 现读，不另抄 —— 抄一份就有了第二份真相。"""
     assert bsp.USAGE in bsp.__doc__
+
+
+@pytest.fixture
+def payload_repo(tmp_path):
+    root = tmp_path / "repo"
+    (root / "src" / "nested").mkdir(parents=True)
+    (root / "Dockerfile").write_text("COPY src/ /app/src/\n", encoding="utf-8")
+    (root / "src" / "ok.py").write_text("print(42)", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("name", [
+    ".env", "test.env", ".env.local", ".credentials", ".credentials.json",
+    ".ENV", ".Env.local", "client.ENV", "Credentials.JSON", ".Credentials.dev",
+    "credentials.json", ".venv/config", ".git/config", "local.egg-info/PKG-INFO",
+    "package.dist-info/METADATA", "compiled.pyc", "__pycache__/example",
+])
+def test_packaging_omits_local_files_and_sweep_flags_manual_copies(tmp_path, payload_repo, name):
+    relative = Path("src/nested") / name
+    local = payload_repo / relative
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_text("local-only", encoding="utf-8")
+    dest = tmp_path / "out"
+    dest.mkdir()
+    assert bsp.compose(dest, payload_repo) == [Path("src/ok.py")]
+    assert not (dest / relative).exists()
+    assert bsp.sweep(dest) == []
+
+    manual = dest / relative
+    manual.parent.mkdir(parents=True, exist_ok=True)
+    manual.write_text("local-only", encoding="utf-8")
+    # 命中目录时就应停止，不进入 .git 或 .venv 读取其内容。
+    blocked = Path("src/nested") / Path(name).parts[0]
+    assert any(str(blocked) in item for item in bsp.sweep(dest))
+
+
+def test_cli_preserves_unrelated_files_in_output_directory(tmp_path):
+    keep = tmp_path / "keep.txt"
+    keep.write_text("unchanged", encoding="utf-8")
+    assert bsp.main(["build_space_payload.py", str(tmp_path)]) != 0
+    assert list(tmp_path.iterdir()) == [keep]
+    assert keep.read_text(encoding="utf-8") == "unchanged"
+
+
+@pytest.mark.parametrize("target", ["../outside/", "./", "src/../"])
+def test_copy_root_must_be_a_subdirectory(tmp_path, payload_repo, target):
+    (tmp_path / "outside").mkdir()
+    (payload_repo / "Dockerfile").write_text(f"COPY {target} /app/src/\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        bsp.compose(tmp_path / "out", payload_repo)
+
+
+def test_output_inside_copy_root_is_rejected(payload_repo):
+    dest = payload_repo / "src" / "nested" / "out"
+    with pytest.raises(ValueError):
+        bsp.compose(dest, payload_repo)
+    assert not dest.exists()
+
+
+def make_link(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (NotImplementedError, OSError):
+        pytest.skip("当前系统不支持创建符号链接")
+
+
+@pytest.mark.parametrize("as_directory", [True, False])
+def test_payload_rejects_links_and_sweep_never_reads_their_targets(tmp_path, payload_repo, as_directory):
+    other = tmp_path / "outside"
+    other.mkdir()
+    sample = other / "example.yaml"
+    sample.write_text("source_url: file:///synthetic", encoding="utf-8")
+    rel = Path("src/nested/example.yaml")
+    make_link(payload_repo / rel, other if as_directory else sample)
+    with pytest.raises(ValueError):
+        bsp.compose(tmp_path / "out", payload_repo)
+    dest = tmp_path / "manual"
+    (dest / "data").mkdir(parents=True)
+    make_link(dest / "data" / "linked.yaml", other if as_directory else sample)
+    findings = bsp.sweep(dest)
+    assert len(findings) == 1 and "linked.yaml" in findings[0]
+    assert "synthetic" not in findings[0]
+
+
+def test_copy_target_cannot_cross_a_directory_link(tmp_path, payload_repo):
+    (tmp_path / "external" / "app").mkdir(parents=True)
+    make_link(payload_repo / "link", tmp_path / "external")
+    (payload_repo / "Dockerfile").write_text("COPY link/app/ /app/src/\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        bsp.compose(tmp_path / "out", payload_repo)
+
+
+def test_cli_does_not_write_through_a_link(tmp_path):
+    dest = tmp_path / "empty"
+    dest.mkdir()
+    link = tmp_path / "alias"
+    make_link(link, dest)
+    assert bsp.main(["build_space_payload.py", str(link)]) != 0
+    assert bsp.main(["build_space_payload.py", str(link / "out")]) != 0
+    assert not list(dest.iterdir())
+
+
+def test_unreadable_payload_cannot_pass_a_text_scan(tmp_path):
+    (tmp_path / "opaque").write_bytes(b"\xff")
+    assert any("opaque" in item for item in bsp.sweep(tmp_path))
+
+
+def test_cli_scans_the_same_normalized_directory_it_wrote(tmp_path):
+    path = tmp_path / "missing" / ".." / "out"
+    assert bsp.main(["build_space_payload.py", str(path)]) == 0
+    assert (tmp_path / "out" / "src" / "service" / "api.py").is_file()
