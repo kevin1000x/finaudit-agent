@@ -156,3 +156,15 @@ def test_stream_question_and_coverage_limit():
     final = json.loads(request("/verify/stream", payload)[2].splitlines()[-1])
     assert final["report"]["answer"]["metric_id"] == "gross_profit_margin"
     assert final["evidence"] == []
+
+
+def test_wrapped_units_and_independent_lines_are_kept_in_sync():
+    payload = {"text": "600519 2023 年流动比率4.62\n%\n毛利率91.96%"}
+    expected = api.verify_endpoint(payload)[1]
+    status, _, raw = request("/verify/stream", payload)
+    assert status == 200
+    result = json.loads(raw.splitlines()[-1])
+    assert result["report"] == expected["report"]
+    first, second = result["report"]["claims"]
+    assert (first["verdict"], second["verdict"]) == ("INCONSISTENT", "CONSISTENT")
+    assert len(result["evidence"]) == 2

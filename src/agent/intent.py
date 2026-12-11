@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 
 from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
+from .quantities import UNIT_PATTERN
+
 __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
 
 #: 六位股票代码。四位的年份不会误命中。
@@ -46,9 +48,7 @@ _PERIOD = re.compile(
 )
 
 # 在问答和声明的数字遮罩中共用。保留匹配的原始位置，避免挖掉数字后偏移。
-_QUANTITY = re.compile(
-    r"\s*(?:元|[万亿](?=[元股吨人]|[^一-鿿]|$)|千元|百万元|股(?!票)|[%％‰]|个?百分点|倍|天)"
-)
+_QUANTITY = re.compile(r"\s*" + UNIT_PATTERN, re.IGNORECASE)
 _SUB_ANNUAL = re.compile(
     r"(?:[前第]\s*)?[一二三四1-4]\s*季[度报]?|季度|季报|[上下]?半年|中期(?!间费用)|中报"
     r"|(?:前\s*)?[0-9一二三四五六七八九十]{1,2}\s*个?月|月度|月报|月末|月初"
@@ -69,11 +69,11 @@ def entity_codes(text: str) -> list[re.Match[str]]:
     for match in _ENTITY.finditer(text):
         start, end = match.span()
         # 小数、千分位与币种标记。逗号也可能分隔两家公司，不能一律排除。
-        if start and text[start - 1] in ".￥¥$":
+        if start and text[start - 1] in ".．￥¥$":
             continue
         if re.search(r"(?<!\d)\d{1,3},$", text[max(0, start - 5):start]):
             continue
-        if re.match(r"\.\d|,\d{3}(?!\d)", text[end:end + 5]):
+        if re.match(r"[.．]\d|,\d{3}(?!\d)", text[end:end + 5]):
             continue
         if not _QUANTITY.match(text, end):
             matches.append(match)

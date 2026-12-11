@@ -85,3 +85,90 @@ def test_unknown_company_in_quarterly_context_cannot_reuse_previous_company():
     report = claims("毛利率91.96%，宁德时代 2023 年上半年毛利率 32%，2023 年毛利率91.96%")
     assert report[-1]["verdict"] == "NOT_COVERED"
     assert "600519" not in report[-1]["asked"]
+
+
+@pytest.mark.parametrize("fragment, verdict, reference, interval, tolerance", [
+    ("毛利率91.96%", "CONSISTENT", "91.964937%", "[91.955%, 91.965%]", "0.00005"),
+    ("毛利率91.9600%", "INCONSISTENT", "91.964937%", "[91.95995%, 91.96005%]", "0.0000005"),
+    ("净利率50.6%", "AMBIGUOUS_BASIS", "50.60075%", "[50.55%, 50.65%]", "0.0005"),
+    ("流动比率4.0", "INCONSISTENT", "4.623892", "[3.95, 4.05]", "0.05"),
+    ("营运资金1,764.7491亿元", "CONSISTENT", "1764.749063亿元",
+     "[1764.74905亿元, 1764.74915亿元]", "5000"),
+])
+def test_compare_in_declared_unit_without_rounding_evidence(fragment, verdict, reference, interval, tolerance):
+    claim, = claims(fragment)
+    assert claim["verdict"] == verdict
+    assert reference in claim["reason"]
+    assert interval in claim["reason"]
+    assert Decimal(claim["stated_tolerance"]) == Decimal(tolerance)
+    if fragment.startswith("毛利率"):
+        assert claim["answer"]["value"] == "0.9196493724135797573790928685"
+
+
+def test_preserve_significant_digits_beyond_decimal_default_precision():
+    num = "0.91964937241357975737909286851"
+    claim, = claims("毛利率" + num)
+    assert claim["stated_value"] == num
+    assert claim["verdict"] == "INCONSISTENT"
+
+
+def test_synthetic_visible_before_evidence_and_in_exported_report():
+    _, body = api.verify_endpoint({"text": "900001 2023 年毛利率50.6%，贵州茅台2023年毛利率91.96%"})
+    summary = body["page"].split("小计")[0]
+    assert "合成" in summary.split("2. 贵州茅台")[0]
+    assert "合成" not in summary.split("2. 贵州茅台")[1]
+    assert "每一个能核的数都有人签过字" not in body["page"]
+
+
+@pytest.mark.parametrize("title", ["宁德时代", "2023 年宁德时代", "宁德时代 2023 年", "某银行："])
+def test_unrecognised_heading_cannot_inherit_previous_entity(title):
+    report = claims("毛利率91.96%\n" + title + "\n毛利率91.96%")
+    assert report[-1]["verdict"] == "NOT_COVERED"
+    assert "600519" not in report[-1]["asked"]
+
+
+@pytest.mark.parametrize("text, verdict", [
+    ("营运资金1764.7491\n亿元", "CONSISTENT"),
+    ("毛利率91.96\n %", "CONSISTENT"),
+    ("流动比率4.62\r\n%", "INCONSISTENT"),
+    ("流动比率4.0\n至5.0", "NOT_COVERED"),
+    ("毛利率91.96%\n以上", "NOT_COVERED"),
+    ("毛利率91.96%\n以下", "NOT_COVERED"),
+    ("流动比率4.0~\n5.0", "NOT_COVERED"),
+])
+def test_line_wrapping_does_not_drop_qualifier(text, verdict):
+    claim, = claims(text)
+    assert claim["verdict"] == verdict
+
+
+@pytest.mark.parametrize("unit", ["万美元", "万港元", "亿港元", "万以上", "bp", "元/股"])
+def test_amount_never_overrides_the_registered_company(unit):
+    _, body = api.verify_endpoint({"text": "贵州茅台 2019 年营运资金600309" + unit + "，毛利率91.96%"})
+    first, second = body["report"]["claims"]
+    assert first["stated_text"].startswith("600309")
+    assert first["verdict"] == second["verdict"] == "NOT_COVERED"
+    assert "600309" not in second["asked"]
+
+
+def test_missing_field_does_not_claim_company_omission():
+    status, body = api.verify_endpoint({"text": "贵州茅台 2023 年加权平均净资产收益率 44%"})
+    assert status == 200
+    reason = body["report"]["claims"][0]["reason"]
+    assert "未核验" in reason
+    assert "公司未披露" not in body["page"].split("小计")[0]
+
+
+@pytest.mark.parametrize("alias", ["存货周转天数", "总资产周转率"])
+def test_model_cannot_decide_verdict_by_unit(alias):
+    from agent.verify import read_input, Verdict
+    report = read_input("600519 2023 年营运效率 50天", api._registry(),
+                        source=api._pick_source(), ask_model=lambda _: alias)
+    claim, = report.claims
+    assert claim.verdict is Verdict.AMBIGUOUS_BASIS
+    if alias == "总资产周转率":
+        assert "单位" in claim.reason
+
+
+def test_sign_does_not_cross_a_masked_year():
+    amount = stated_value("600519 毛利率 - 2023 年 10%")
+    assert amount and amount.text == "10%"

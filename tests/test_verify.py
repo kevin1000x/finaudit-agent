@@ -370,6 +370,7 @@ _ALLOWED_IMPORTS = frozenset(
         "semantic_layer.explain",
         ".answer",
         ".intent",
+        ".quantities",  # 仅依赖 re 和 decimal，问答及核查共用单位表。
     }
 )
 
@@ -565,7 +566,7 @@ def test_后面的句子自己写了别的公司时主体不被覆盖(registry, 
     #    直接断言 answer.value 就是万华的那个数。比原来那条断言更紧，不是更松。
     assert 第二条.verdict is Verdict.AMBIGUOUS_BASIS
     assert str(第二条.answer.value).startswith("0.5464")
-    assert "0.5464" in 第二条.reason
+    assert "54.64" in 第二条.reason and "%" in 第二条.reason
 
 
 def test_没有年份时期间承接但主体不承接(registry, source):

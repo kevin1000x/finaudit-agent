@@ -35,12 +35,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from enum import Enum
 
 from semantic_layer.explain import wrap
 
-from .answer import Answer, answer_question, render_answer
+from .answer import Answer, answer_question, refusal_reason, render_answer
+from .quantities import AMOUNT, SCALE, UNIT_PATTERN
 from .intent import (
     _AMBIGUOUS_PREFIX,
     _AMBIGUOUS_SUFFIX,
@@ -122,27 +123,9 @@ _SPLIT = re.compile(r"(?:[。；;！？?\n，]|!(?!\s*=)|(?<![0-9]),|,(?![0-9]))
 
 #: 数值。**逗号分组**（`1,477`）要在小数点之前一并吃掉，
 #: 否则 `1,477.5` 会被切成 `1` 与 `477.5` 两个数 —— 两个都是假的。
-_AMOUNT = {
-    "元": Decimal(1), "千元": Decimal(1000), "万元": Decimal(10000),
-    "万": Decimal(10000), "百万元": Decimal(10**6),
-    "亿": Decimal(10**8), "亿元": Decimal(10**8),
-}
-_SCALE = {
-    **_AMOUNT,
-    None: Decimal(1), "天": Decimal(1), "次": Decimal(1), "倍": Decimal(1),
-    "%": Decimal("0.01"), "％": Decimal("0.01"), "‰": Decimal("0.001"),
-    "个百分点": Decimal("0.01"), "百分点": Decimal("0.01"),
-}
-# 也识别常见但无法换算的单位，避免把「万美元」读成「万」去比人民币。
-_UNITS = sorted(
-    [u for u in _SCALE if u] +
-    ["股", "万股", "亿股", "美元", "万美元", "亿美元", "港元", "万港元", "亿港元",
-     "欧元", "日元", "基点", "bps", "bp", "元/股"],
-    key=len, reverse=True,
-)
 _NUMBER = re.compile(
     r"(?<![\d.．])((?:[-−－负+]\s*)?(?:\d+(?:,\d{3})*(?:[.．]\d+)?|[.．]\d+))"
-    r"\s*(" + "|".join(map(re.escape, _UNITS)) + ")?", re.IGNORECASE,
+    r"\s*(" + UNIT_PATTERN + ")?", re.IGNORECASE,
 )
 _NUMERIC_TRANSLATION = str.maketrans({"−": "-", "－": "-", "负": "-", "．": ".", ",": "", " ": ""})
 # 仅作拒判。当前五态中的一致与不一致比较的是单个等值声明。
@@ -160,7 +143,7 @@ def _compatible_unit(metric_id: str, unit: str | None) -> bool:
     if unit is None:
         return True
     if metric_id in _AMOUNT_METRICS:
-        return unit in _AMOUNT
+        return unit in AMOUNT
     if metric_id.endswith("_turnover_days"):
         return unit == "天"
     if unit == "次":
@@ -255,6 +238,7 @@ class Claim:
             "asked": self.asked,
             "stated_value": None if self.stated is None else str(self.stated.value),
             "stated_text": None if self.stated is None else self.stated.text,
+            "stated_tolerance": None if self.stated is None else str(self.stated.tolerance),
             "reason": self.reason,
             "inherited": self.inherited,
             "answer": None if self.answer is None else self.answer.to_dict(),
@@ -291,10 +275,11 @@ class VerifyReport:
 
 def _mask(text: str) -> str:
     """只遮掉意图解析认定的代码与年份，等宽替换以保留原文位置。"""
+    # 不使用空格，符号和单位的可选间距不能跨越代码或年份。
     chars = list(text)
     for match in entity_codes(text):
-        chars[match.start():match.end()] = "　" * len(match.group())
-    return _PERIOD.sub(lambda m: "　" * len(m.group()), "".join(chars))
+        chars[match.start():match.end()] = "▧" * len(match.group())
+    return _PERIOD.sub(lambda m: "▧" * len(m.group()), "".join(chars))
 
 
 def numbers_in(text: str) -> list:
@@ -321,15 +306,18 @@ def _as_stated(m):
     except InvalidOperation:  # pragma: no cover - 正则已经保证它是个数
         return None
     # 不支持的单位在判定之前拒绝，不将未换算的数拿去比较。
-    scale = _SCALE.get(unit, Decimal(1))
+    scale = SCALE.get(unit, Decimal(1))
     # 末位所在的十进制位：`Decimal("50.6").as_tuple().exponent` 是 -1。
     ulp = Decimal(10) ** base.as_tuple().exponent
-    return StatedValue(
-        text=m.group(0).strip(),
-        unit=unit,
-        value=base * scale,
-        tolerance=ulp * scale / 2,
-    )
+    # Decimal 的默认 28 位精度可能把末位差异抹去。倍率都是 10 的整数次幂。
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(raw) + 10)
+        return StatedValue(
+            text=m.group(0).strip(),
+            unit=unit,
+            value=base * scale,
+            tolerance=ulp * scale / 2,
+        )
 
 
 def stated_value(text: str):
@@ -360,6 +348,19 @@ def _says_change(seg: str, alias) -> str | None:
     return None
 
 
+# PDF 换行可能恰好落在数与单位、范围或比较限定词之间。
+_CONTINUATION = re.compile(
+    r"(?<=\d)\n(?=" + UNIT_PATTERN + r")"
+    r"|(?<=[\d%％‰元万亿天])\n(?=以[上下内外]|[~～至到]\s*[-−－负+\d.])"
+    r"|(?<=[~～至到])\n(?=[-−－负+\d.])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_lines(text: str) -> str:
+    return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+
+
 def split_segments(text: str) -> list:
     """一段话 → 若干条候选声明。**只按标点切，不按语义切。**
 
@@ -368,7 +369,8 @@ def split_segments(text: str) -> list:
     `NOT_CHECKABLE` 兜住 —— 多出一条「不是可核声明」是**正当输出**，
     不是缺陷。
     """
-    return [" ".join(seg.split()) for seg in _SPLIT.split(text) if seg.strip()]
+    text = _CONTINUATION.sub(" ", _normalize_lines(text))
+    return [s.strip() for s in _SPLIT.split(text) if s.strip()]
 
 
 #: 一次请求最多核几条。**这不是礼貌边界，是一道真的闸门。**
@@ -449,8 +451,7 @@ def _subject_written(seg: str, registry) -> str | None:
     """这一句在指标名前面，是不是写着一个**我认不出的主体**。是就返回那截原文。
 
     只在 `_entity_in()` 一个主体都没认出来时调用。锚点按序取：认出的指标名、
-    近似命中的那个说法、年份。三样都没有就不判 —— 那时分不清哪一截是主体、
-    哪一截是一个认不出的指标名，而那句话本来就会因为认不出指标名被拒。
+    近似命中的那个说法。没有指标时检查整段，以免未知的独立公司标题沿用前一主体。
 
     🔴 判据是「剩下的字」，不是「像不像公司名」：后者要编一张公司名词表，
     而覆盖面之外的公司正是这张表永远收不全的那些。
@@ -461,11 +462,7 @@ def _subject_written(seg: str, registry) -> str | None:
         seg = seg.replace(period, " ")
     alias, near = _match_alias(registry, seg)
     说法 = alias or (near[0] if near else None)
-    if 说法:
-        锚 = seg.find(说法)
-    else:
-        年 = _PERIOD.search(seg)
-        锚 = 年.start() if 年 else 0
+    锚 = seg.find(说法) if 说法 else len(seg)
     if 锚 <= 0:
         return None
     head = _ENTITY.sub(" ", _PERIOD.sub(" ", seg[:锚]))
@@ -548,6 +545,28 @@ def _entity_in(seg: str, source, registry):
     return got[0] if len(got) == 1 else AMBIGUOUS
 
 
+def _compare(stated: StatedValue, actual: Decimal) -> tuple[bool, str]:
+    """以声明精度的半个末位为界，先用原值判断，再按声明单位显示。"""
+    if not actual.is_finite():
+        raise InvalidOperation
+    scale = SCALE[stated.unit]
+    unit = stated.unit or ""
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(stated.text) + 12, len(actual.as_tuple().digits) + 12)
+        low = (stated.value - stated.tolerance) / scale
+        high = (stated.value + stated.tolerance) / scale
+        ref = actual / scale
+        ok = low <= ref <= high
+        # 简写不能让边界外的数看似在区间内。若四舍五入会改变判定，显示完整值。
+        shown = round(ref, 6)
+        if (low <= shown <= high) != ok:
+            shown = ref
+        prefix = "约为" if shown != ref else "为"
+        value = format(shown.normalize(), "f") + unit
+        interval = f"[{low:f}{unit}, {high:f}{unit}]"
+        return ok, f"{prefix} {value}，按声明精度允许的区间为 {interval}"
+
+
 def _judge(
     answer: Answer,
     stated: StatedValue,
@@ -588,14 +607,11 @@ def _judge(
             "看起来正常的错判定，所以不比。",
         )
     if answer.refused:
-        理由 = str((answer.refusal or {}).get("detail") or "（没有给出理由）")
-        return Verdict.NOT_COVERED, 理由
+        return Verdict.NOT_COVERED, refusal_reason(answer)
 
+    unit_warning = ""
     if not _compatible_unit(answer.metric_id or "", stated.unit):
-        return (
-            Verdict.NOT_COVERED,
-            "声明中的单位「" + str(stated.unit) + "」与指标不匹配或无法换算，未作数值比较。",
-        )
+        unit_warning = f"声明中的单位「{stated.unit}」与指标不匹配或无法换算，未作数值比较。"
 
     defn = registry.definitions.get(answer.metric_id) if answer.metric_id else None
     display = getattr(defn, "display_name", None)
@@ -624,17 +640,18 @@ def _judge(
             "你写的说法不在别名表里，是**模型**把它归到了「" + str(alias) + "」这一条上。"
             "那一步是替你做的一次口径判断 —— 本系统按「" + str(display) + "」算出 "
             + str(answer.value) + "。换一条别名就是另一个口径、另一个数，"
-            "所以这里不写「一致」。",
+            "所以这里不写「一致」。" + unit_warning,
         )
+    if unit_warning:
+        return Verdict.NOT_COVERED, unit_warning
 
-    ok = False
     try:
-        ok = abs(Decimal(str(answer.value)) - stated.value) <= stated.tolerance
-    except (InvalidOperation, ValueError, TypeError):  # pragma: no cover
-        ok = False
+        ok, detail = _compare(stated, Decimal(str(answer.value)))
+    except (InvalidOperation, ValueError, TypeError):
+        return Verdict.NOT_COVERED, "没有有效的有限数值可供核查。"
 
     对上没 = "对得上" if ok else "对不上"
-    本系统 = "本系统按「" + str(display) + "」算出 " + str(answer.value)
+    本系统 = "「" + str(display) + "」" + detail
 
     # 🔴 **口径未声明优先于一致 / 不一致。判据有两条，并联。**
     #
@@ -702,7 +719,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     `registry` / `source` / `ask_model` 与 `answer_question` 同义，原样透传 ——
     本模块**不自己 import 任何 LLM 客户端**，那条边界在这里与 `intent.py` 一样成立。
     """
-    normalized = "\n".join(" ".join(line.split()) for line in str(text).splitlines() if line.strip())
+    normalized = _normalize_lines(str(text))
     segments = split_segments(normalized)
 
     # `D-041` §1 的判据：整段里有没有一个没被主体 / 期间消耗掉的数值。
@@ -899,6 +916,8 @@ def render_report(
     for i, c in enumerate(report.claims, 1):
         L.append(_MARK[c.verdict] + " " + str(i) + ". " + c.text)
         L.extend(wrap(c.verdict.value, indent="     "))
+        if c.answer and str(c.answer.evidence.get("data_source")).startswith("fixture:"):
+            L.extend(wrap("合成样例，使用虚构公司与数值。", indent="     "))
         if c.inherited:
             L.extend(wrap("（" + c.inherited + "）", indent="     "))
         if c.reason:
@@ -916,9 +935,9 @@ def render_report(
     L.append("")
     L.extend(
         wrap(
-            "「核不了」与「不是可核声明」都是正当输出，不是失败。"
-            "本系统只覆盖人工逐字段核对过的公司与年度 —— 覆盖面窄是刻意的，"
-            "换来的是每一个能核的数都有人签过字。",
+            "「核不了」与「不是可核声明」均为正当输出。"
+            "数值以证据链中的原值比较。允许区间取声明末位的半个单位，包含两端。"
+            "标为合成样例的公司及数值仅用于演示。",
             indent="",
         )
     )

@@ -864,6 +864,19 @@ def _input_lines(defn, inputs: dict, provenance: dict | None = None) -> list:
     return out
 
 
+def refusal_reason(answer: Answer) -> str:
+    """真实年报只导出逐项核过的字段，不能把导出缺失归因于公司。"""
+    refusal = answer.refusal or {}
+    if (
+        refusal.get("code") == RefusalCode.UNDEFINED_CONDITION_HIT.name
+        and str(answer.evidence.get("data_source") or "").startswith("annual-report:")
+        and answer.inputs
+        and all(v == _shown(None) for v in answer.inputs.values())
+    ):
+        return "本系统尚未核验所需字段，无法据此计算。缺少核验数据不说明年报里没有披露。"
+    return str(refusal.get("detail") or "（没有给出理由）")
+
+
 def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = None) -> str:
     """一次问答 → 一页给人读的答案。**内容全部来自 `answer` 与 `defn`，不新增。**"""
     L: list = []
@@ -873,24 +886,7 @@ def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = No
 
     if answer.refused:
         L.append(_A_REFUSED)
-        L.extend(wrap("· " + str(answer.refusal.get("detail") or "（没有给出理由）")))
-        # 🔴 定义写的拒答理由以「数据源 = 整份年报」为前提（「公司未披露…」）。
-        #    真实数据源只导出人工核对过的字段 ⇒ 这一行不在，**不等于**年报里没有。
-        #    2026-11-01 实测：问茅台 2023 的加权平均 ROE，页面头一句说「公司未披露」，
-        #    而茅台 2023 年报披露了它。合成夹具不加这一句：缺了就是那家虚构公司没有。
-        if (
-            answer.refusal.get("code") == RefusalCode.UNDEFINED_CONDITION_HIT.name
-            and str(answer.evidence.get("data_source") or "").startswith("annual-report:")
-            and answer.inputs
-            and all(v == _shown(None) for v in answer.inputs.values())
-        ):
-            L.extend(
-                wrap(
-                    "· ⚠️ 这条之所以成立，是因为本系统的数据里没有这一行 —— 只导出了"
-                    "人工逐字段核对过的字段。它不说明年报里没有披露：年报可能披露了，"
-                    "只是这个字段还没核对过。"
-                )
-            )
+        L.extend(wrap("· " + refusal_reason(answer)))
         L.append("")
         # `D-038 G2`：拒答条件成立时，把那一条引用的字段连同取值摆出来。
         # 只说「触发了」，读者确认不了「触发得对」。
