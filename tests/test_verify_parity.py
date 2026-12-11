@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from agent import verify
-from eval.verify_run import render, run_suite
+from eval.verify_run import EVAL_ROOT, judge_case, main, render, run_suite
 from service import api, model
 
 
@@ -16,7 +16,10 @@ def _suite(root, *texts):
     cases = root / "cases"
     cases.mkdir()
     for i, text in enumerate(texts):
-        case = {"id": str(i), "conclusion": text, "expected": {"read_as": "QUESTION"}}
+        case = {
+            "id": str(i), "category": "V1", "conclusion": text,
+            "expected": {"read_as": "QUESTION", "claims": []},
+        }
         (cases / f"{i}.yaml").write_text(yaml.safe_dump(case), encoding="utf-8")
     return root
 
@@ -80,3 +83,48 @@ def test_unconfigured_model_stays_offline(monkeypatch, tmp_path):
     report = run_suite(_suite(tmp_path, UNKNOWN))
     assert not report["model_wired"] and report["model_note"] is None
     assert not report["results"][0]["model_consulted"]
+
+
+def test_answer_suite_rejected_without_scoring_or_writing(tmp_path, capsys):
+    code = main(["--suite", "testdata/sample-suite", "--report", str(tmp_path)])
+    output = capsys.readouterr()
+    assert code != 0 and "核查题" in output.err and "S-C2-001.yaml" in output.err
+    assert not output.out and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("invalid", [
+    {"id": "0"},
+    {"category": "C2"},
+    {"conclusion": None},
+    {"conclusion": "   "},
+    {"conclusion": "数" * (api.MAX_VERIFY_BYTES // 3 + 1)},
+    {"expected": {"read_as": "OTHER"}},
+    {"expected": {"read_as": "STATEMENT", "claims": ["无效判据"]}},
+    {"expected": {"read_as": "QUESTION", "claims": [], "answer": ["无效判据"]}},
+])
+def test_bad_last_case_rejected_before_first_model_call(tmp_path, invalid):
+    suite = _suite(tmp_path, UNKNOWN, ALIAS)
+    last = suite / "cases" / "1.yaml"
+    case = yaml.safe_load(last.read_text(encoding="utf-8"))
+    last.write_text(yaml.safe_dump(case | invalid), encoding="utf-8")
+    # 首题需要归一。若读一题跑一题，_offline 会先报意外调用模型。
+    with pytest.raises(ValueError, match="1.yaml"):
+        run_suite(suite)
+
+
+@pytest.mark.parametrize("case_id", ["V-015", "V-027"])
+def test_question_requires_an_answer_even_for_a_refusal(case_id):
+    path = EVAL_ROOT / "frozen-04" / "cases" / f"{case_id}.yaml"
+    case = yaml.safe_load(path.read_text(encoding="utf-8"))
+    empty = verify.VerifyReport(text=case["conclusion"], read_as=verify.ReadAs.QUESTION)
+    result = judge_case(case, empty)
+    assert not result["passed"] and any("答案" in p for p in result["problems"])
+
+
+def test_timeout_before_first_attempt_does_not_count_as_call(monkeypatch, tmp_path):
+    monkeypatch.setattr(model, "TIMEOUT_S", 0)
+    report = run_suite(_suite(tmp_path, UNKNOWN))
+    result, = report["results"]
+    assert not result["model_consulted"] and "超时" in result["model_note"]
+    assert not report["model_wired"]
+    assert "未调用" in report["model_note"] and "超时" in report["model_note"]

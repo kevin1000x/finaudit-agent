@@ -20,8 +20,11 @@ python -m eval.verify_run --suite frozen-04       # 冻结校验 + 判分
 python -m eval.verify_run --suite frozen-03
 ```
 
-⚠️ **引用 `frozen-04` 的读数时必须一并抄出 `model_wired`**：为 `false` 时那是
-「关掉说法归一之后」的分数，不是线上那套系统的分数（`N-78`）。
+⚠️ **引用 `frozen-04` 的读数时一并写明 `run_at`、`model_wired` 和 `model_note`**（`N-78`）。
+`model_wired: true` 表示本轮尝试过模型调用且全程无归一错误，候选是否被采用仍以证据页为准。
+为 `false` 时，`model_note` 为空表示没配置模型，分数仅代表离线核查。有说明时请区分已配置但未调用、
+归一超时或部分调用失败。部分失败的分数可能包含模型参与的结果。逐题查看 `model_consulted`
+了解是否尝试调用，查看 `model_note` 了解错误，首次调用前预算耗尽也会记录错误。
 ⚠️ 它是**回归不是检验** —— 出题人就是写实现的人，限定见 `eval/frozen-04/FREEZE.md` §限定。
 ⚠️ **不要去跑 `frozen-03` 再引用它的数**：那一批里有三题的标准答案与定义语料矛盾，
 作废逐条在 `eval/frozen-03/VOIDED.yaml`。它的 14 份题面**一个字节都不许改**
