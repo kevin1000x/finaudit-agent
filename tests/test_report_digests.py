@@ -79,6 +79,9 @@ def check_export(tmp_path):
     ("is.operating_revenue_prior_as_presented", "本期金额", "营业收入同比增长率"),
     ("bs.total_assets", "2022年12月31日", "资产负债率"),
     ("bs.total_assets", "2023年1月1日", "资产负债率"),
+    ("bs.total_assets", "2023年09/30", "资产负债率"),
+    ("bs.total_assets", "2023年09.30", "资产负债率"),
+    ("bs.total_assets", "2023年09-30", "资产负债率"),
     ("bs.total_assets", "期初余额", "资产负债率"),
 ])
 def test_wrong_column_cannot_authorize_a_calculation(check_export, field, column, metric):
@@ -145,6 +148,7 @@ def test_boolean_trigger_operands_must_be_boolean_even_without_enum(check_export
 @pytest.mark.parametrize("header", [
     "2023年上半年", "2023年第一季度", "2023年1-6月", "2023年1月1日-2023年6月30日",
     "2023/01/01—2023/09/30", "2023年Q1", "2023年下半年", "本年1至3月",
+    "2023年1H", "2023年01/01-06/30", "2023年１Ｑ", "2023年01.01至06.30",
 ])
 def test_partial_period_column_is_not_a_full_year(check_export, header):
     doc, run = check_export
@@ -154,7 +158,7 @@ def test_partial_period_column_is_not_a_full_year(check_export, header):
 
 
 @pytest.mark.parametrize("header", [
-    "2023年度", "本期金额", "2023年1-12月", "2023年1月1日至2023年12月31日", "2023/01/01—2023/12/31",
+    "2023年度", "本期金额", "2023年1-12月", "2023年01/01-12/31", "2023年1月1日至2023年12月31日", "2023/01/01—2023/12/31",
 ])
 def test_matching_annual_column_is_still_accepted(check_export, header):
     doc, run = check_export

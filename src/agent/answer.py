@@ -223,7 +223,8 @@ def _matches_location(field_name: str, where: dict, row: dict, year: int) -> boo
         rest = _CLOSING_DATE.sub("", header)
     else:
         rest = _YEAR_SPAN.sub("", header)
-    return not sub_annual_period(rest) and not re.search(r"\d{4}[./-]\d{1,2}", rest)
+    # 列头独立于金额。完整年度或期末日期去除后，残余的数字日期（含 09.30）不应取用。
+    return not sub_annual_period(rest) and not re.search(r"\d[./．／－-]\d", rest)
 
 
 class FixtureSource:

@@ -72,7 +72,10 @@ def test_short_name_is_only_absorbed_inside_the_longer_mention(registry):
         assert isinstance(got, Intent) and got.entity == "900002"
 
 
-@pytest.mark.parametrize("period", ["12023 年", "2023 年前三季度", "2023 年上半年", "2023年Q1"])
+@pytest.mark.parametrize("period", [
+    "12023 年", "2023 年前三季度", "2023 年上半年", "2023年Q1", "2023年1Q",
+    "2023年２ｈ", "2023年01/01-06/30", "2023年09-30", "2023年1.1至6.30",
+])
 def test_a_subannual_or_embedded_date_is_not_an_annual_period(registry, period):
     got = parse_intent(f"600519 {period}毛利率是多少", registry)
     assert isinstance(got, Refusal)
@@ -171,3 +174,10 @@ def test_each_registered_alias_and_machine_id_still_resolves(registry):
         got = parse_intent(f"600519 2023 年{alias}", registry, unexpected_model)
         assert isinstance(got, Intent), alias
         assert got.metric_id == expected
+
+
+@pytest.mark.parametrize("fragment", ["1.23%", "0.91", "12.31 亿元", "1.2倍", "1.01 万元"])
+def test_decimal_amounts_are_not_dates(fragment):
+    from agent.intent import sub_annual_period
+
+    assert sub_annual_period("600519 2023年" + fragment) is None

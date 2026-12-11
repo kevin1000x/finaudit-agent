@@ -73,7 +73,10 @@ def test_incompatible_units(fragment):
     assert "单位" in claim["reason"]
 
 
-@pytest.mark.parametrize("period", ["上半年", "三季度", "第三季度", "q3", "H1", "3月"])
+@pytest.mark.parametrize("period", [
+    "上半年", "三季度", "第三季度", "q3", "H1", "3月", "1H", "３Ｑ", "2 q", "01/01-06/30",
+    "9/30", "09-30", "01.01至06.30", "2023.01.01—2023.09.30",
+])
 def test_non_annual_heading_blocks_silent_annual_inheritance(period):
     report = claims(period + "，毛利率91.96%，2023 年毛利率91.96%")
     assert report[-2]["verdict"] == "NOT_COVERED"
