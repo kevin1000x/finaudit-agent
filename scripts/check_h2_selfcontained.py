@@ -24,6 +24,7 @@
 |---|---|---|
 | 作答 | 「这个数是拿哪几个数算出来的」且**每个字段都有取值** | `D-038 G1`：不给输入，读者只能选择信或不信 |
 | 拒答·触发了口径里的某一条 | 「凭什么说满足了这一条」且带字段取值 | `D-038 G2`：只说「触发了」，读者确认不了「触发得对」 |
+| 拒答·无法判断可比性标记 | 标明缺失的字段、拒答码和标记标识 | 未取到输入时不能声称条件已触发 |
 | 拒答·没有这个指标 | 「我们当时有哪些指标」清单 | `D-038 G3`：否则这是一句不可证伪的断言 |
 | 拒答·题面缺主体/期间 | 理由里**点名缺的是哪一项** | 这类页面的自足性就在那句话里；`G3` 刻意不挂（`answer.py` 写明：那时 94 行清单与结论无关） |
 | 拒答·数据源里没这一行 | 说清是哪个数据源、取的哪一行 | 读者要能分清「没有这家公司」与「这家公司没有这个指标」 |
@@ -68,8 +69,11 @@ from agent.answer import (  # noqa: E402
     _A_WHERE as H_WHERE,
     _A_WHERE_REFUSED as H_WHERE_REFUSED,
     _A_WHY_HIT as H_WHY_HIT,
+    _A_FLAG_MISSING as H_FLAG_MISSING,
     _shown,
 )
+from semantic_layer import dsl  # noqa: E402
+from semantic_layer.explain import APPENDIX_TITLE  # noqa: E402
 
 #: 拒答理由的措辞 → 该页属于哪一类。**顺序有意义**，先匹配到的算。
 #
@@ -171,10 +175,53 @@ def _all_inputs_have_values(section: str) -> bool:
     return True
 
 
+def _appendix(body: str) -> str:
+    """只核末尾的机器附录。题面或口径说明里的相同字样不能充当执行记录。"""
+    _, found, appendix = body.replace("\r\n", "\n").rpartition("\n" + APPENDIX_TITLE + "\n")
+    return appendix if found else ""
+
+
+def _flag_gaps(body: str) -> list[str]:
+    gaps = []
+    why = "".join((_section(body, H_REFUSED) or "").split())
+    inputs = _section(body, H_FLAG_MISSING) or ""
+    if (not why or "没有给出理由" in why or _section(body, H_WHY_HIT) is not None
+            or not _all_inputs_have_values(inputs) or _shown(None) not in inputs.replace("\n", "")):
+        gaps.append("标记无法判断时必须说明理由并标出缺失的字段，不能声称已触发")
+
+    before, found, run = _appendix(body).rpartition("\n  这次执行\n")
+    if not found:
+        return gaps + ["缺本次执行的附录"]
+    if not re.search(r"(?m)^ +拒答理由码\n +↳ UNEVALUABLE_CONDITION$", run):
+        gaps.append("缺少标记无法求值的拒答理由码")
+    sources = re.findall(r"(?m)^ +拒答依据标识\n +↳ flags\.([a-z_][a-z_0-9]*)$", run)
+    if len(sources) != 1:
+        return gaps + ["缺少唯一的标记标识"]
+
+    # 标记描述可能折行，机器表达式由 render_appendix 原样输出。
+    rules = _section(before, "可比性标记") or ""
+    fields = _section(before, "这次读到的字段取值") or ""
+    key, _, value = fields.partition("\n↳ ")
+    flag = re.escape(sources[0])
+    matches = re.findall(rf"(?m)(?:^|\n)(?:[^\n]*（{flag}）|{flag})\n↳ (.+)$", rules)
+    if len(matches) != 1 or value != _shown(None):
+        return gaps + ["标记标识或缺失字段与附录不符"]
+    try:
+        refs = dsl.parse_condition(matches[0]).field_refs
+    except (dsl.DslError, RecursionError):
+        return gaps + ["标记表达式无法解析"]
+    if key not in refs:
+        gaps.append("标记表达式未引用所列缺失字段")
+    return gaps
+
+
 def classify(body: str) -> str:
     if _section(body, H_ANSWER) is not None:
         return "answered"
     why = _section(body, H_REFUSED) or ""
+    if (_section(body, H_FLAG_MISSING) is not None or "无法判断可比性标记" in "".join(why.split())
+            or "\n      ↳ flags." in _appendix(body)):
+        return "flag_missing"
     if _section(body, H_WHY_HIT) is not None:
         return "rule_hit"
     for 措辞, kind in REFUSAL_KINDS:
@@ -193,6 +240,8 @@ def check_one(tag: str, body: str) -> list[str]:
             gaps.append("作答页缺「" + H_INPUTS + "」（D-038 G1）")
         elif not _all_inputs_have_values(inputs):
             gaps.append("「" + H_INPUTS + "」至少一项只有字段名、没有取值（D-038 G1）")
+    elif kind == "flag_missing":
+        gaps.extend(_flag_gaps(body))
     elif kind == "rule_hit":
         why = _section(body, H_WHY_HIT)
         if not _has_value(why):

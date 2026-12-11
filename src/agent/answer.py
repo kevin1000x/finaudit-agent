@@ -943,14 +943,16 @@ def answer_question(
 
     flags = active_flags(defn, source.row)
     if isinstance(flags, Refusal):
+        missing = {}
         # 抽取器保留原始 DSL 诊断。真实年报的读者需要知道尚未核验的是哪项披露。
         if flags.missing_field and getattr(source, "is_real", False):
             label = short_field_names(defn).get(flags.missing_field)
             if label:
+                missing[flags.missing_field] = _shown(None)
                 flags = replace(
                     flags, detail=f"本系统尚未核验「{label}」，无法判断可比性标记，因此不提供计算结果。"
                 )
-        return _refused(intent, digest, flags, dict(base), "passed")
+        return _refused(intent, digest, flags, dict(base), "passed", inputs=missing)
 
     # `D-038 G1`：公式真正读到的那几个数。
     # 🔴 **这份东西此前就在这里**，但只被喂进了下面那个哈希，从未渲染出来。
@@ -1038,6 +1040,7 @@ _A_BASIS = "用的是哪个口径"
 _A_INPUTS = "这个数是拿哪几个数算出来的"
 #: `D-038 G2` —— 拒答条件成立时，凭什么说它成立
 _A_WHY_HIT = "凭什么说满足了这一条"
+_A_FLAG_MISSING = "判断可比性还缺哪项数据"
 #: `D-038 G3` —— 说「没有这个指标」时，当时有哪些
 _A_REGISTRY = "我们当时有哪些指标"
 #: `G4` —— 说「认不出这家公司」时，当时认得出哪些
@@ -1105,7 +1108,10 @@ def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = No
         # `D-038 G2`：拒答条件成立时，把那一条引用的字段连同取值摆出来。
         # 只说「触发了」，读者确认不了「触发得对」。
         if answer.inputs:
-            L.append(_A_WHY_HIT)
+            if str(answer.refusal.get("source") or "").startswith("flags."):
+                L.append(_A_FLAG_MISSING)
+            else:
+                L.append(_A_WHY_HIT)
             L.extend(_input_lines(defn, answer.inputs))
             L.append("")
     else:
@@ -1311,6 +1317,8 @@ def _execution_pairs(answer: Answer) -> list:
         ])
     if answer.refused and answer.refusal:
         pairs.append(("拒答理由码", str(answer.refusal.get("code"))))
+        if source := answer.refusal.get("source"):
+            pairs.append(("拒答依据标识", str(source)))
     if answer.value is not None:
         pairs.append(("算出来的数", str(answer.value)))
     return pairs
