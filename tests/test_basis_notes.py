@@ -26,6 +26,7 @@ def test_links_specific_rule_and_general_rule(registry):
     assert [s["locator"] for s in answer["data_source"]] == ["第四十三条", "第六条"]
     assert "对可比期间信息不予调整" in answer["data_source"][0]["excerpt"]
     assert "重述" in answer["analysis"]
+    assert "补充" in answer["analysis"] and "第十一条至第十六条" in answer["analysis"]
     rd = explain("研发费用是哪年开始单独列示的", registry)
     assert "2018" in rd["analysis"]
     assert "第 5 页" in rd["data_source"][0]["locator"]

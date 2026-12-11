@@ -52,3 +52,12 @@ def test_cli_no_guess():
     run = subprocess.run(cmd, capture_output=True, text=True)
     assert run.returncode == 1
     assert "未收录" in run.stderr
+
+
+def test_phrase_across_paragraphs_returns_original_text():
+    from knowledge.standards import load_articles, lookup, search
+
+    articles = load_articles()
+    article = lookup(articles, 28, 6)
+    assert "\n" in article.text[:80]
+    assert search(articles, article.text[:80]) == [article]

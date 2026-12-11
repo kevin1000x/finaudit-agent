@@ -86,4 +86,4 @@ def search(articles, phrase: str, standard: int | None = None) -> list[Article]:
     """按原文字面查找，避免把仅有几个相似字的条文当作依据。"""
     phrase = "".join(phrase.split())
     return [a for a in articles if (standard is None or a.standard == standard)
-            and phrase and phrase in a.text]
+            and phrase and phrase in "".join(a.text.split())]
