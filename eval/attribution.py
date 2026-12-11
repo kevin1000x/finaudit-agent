@@ -9,7 +9,7 @@
 ## 判据只能是这三样（`EVAL_CASES` §5.3，硬约束）
 
 1. **结构位置** —— `Answer.gate` 的三态（`not_reached` / `refused` / `passed`）
-2. **口径标识** —— `metric_id` / `metric_version`，与 PDF 文本无关
+2. **机读字段** —— 指标与版本、主体、期间及已触发的标记，与 PDF 文本无关
 3. **闸门返回值** —— `RefusalCode` 是封闭枚举
 
 🔴 **不许拿 `detail` 的措辞做判据。** 理由写在 §5.3：上游排版每家每年都变，
@@ -82,6 +82,9 @@ class FailureKind(Enum):
     VALUE_OUT_OF_TOLERANCE = "数值不在题面声明的容差内"
     WRONG_METRIC = "数值对了但用的不是期望的那份口径"
     WRONG_VERSION = "口径对了但版本不是期望的那一版"
+    WRONG_ENTITY = "作答主体与题面声明不符"
+    WRONG_PERIOD = "作答期间与题面声明不符"
+    MISSING_FLAG = "缺少题面要求触发的标记"
 
 
 #: 每一支拒答码归哪一层。**全枚举穷举，没有兜底分支** ——
@@ -150,11 +153,17 @@ def attribute(kind: FailureKind, answer=None) -> Attribution:
     if kind is FailureKind.EXPECTED_NON_SCALAR:
         return Attribution((LAYER_COMPUTATION,), "expected.value 是非标量结构")
     if kind is FailureKind.VALUE_OUT_OF_TOLERANCE:
-        return Attribution((LAYER_COMPUTATION,), "value 超出 expected.tolerance")
+        return Attribution((LAYER_COMPUTATION,), "value 未通过 expected.tolerance 数值校验")
     if kind is FailureKind.WRONG_METRIC:
         return Attribution((LAYER_DEFINITION,), "metric_id 与 expected 不符")
     if kind is FailureKind.WRONG_VERSION:
         return Attribution((LAYER_DEFINITION,), "metric_version 与 expected 不符")
+    if kind is FailureKind.WRONG_ENTITY:
+        return Attribution((LAYER_INTENT,), "entity 与 expected.entity 不符")
+    if kind is FailureKind.WRONG_PERIOD:
+        return Attribution((LAYER_INTENT,), "period 与 expected.period 不符")
+    if kind is FailureKind.MISSING_FLAG:
+        return Attribution((LAYER_DEFINITION,), "flags 缺少 expected.required_flag")
     # 走不到：`FailureKind` 是封闭枚举，且有一条测试遍历它。
     raise KeyError(f"失败种类 {kind} 没有归因落点")
 
