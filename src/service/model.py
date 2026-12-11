@@ -23,7 +23,9 @@ LLM 客户端，注入仍然发生在服务的组装处（`service/api.py`）。
 
 ## 三件不做的事
 
-1. **不重试、不长等。** 超时 8 秒，一次不成就算了 —— 用户就在那头等着。
+1. **不重试、不长等。** 同一份报告的多次归一共用 8 秒。一次失败，剩余声明按离线态处理。
+   urllib 的 timeout 限制套接字操作，无法强制中断 DNS 或迟迟读不完的响应头。
+   每次读响应体和使用结果前都检查剩余时间，过期结果不采纳。
 2. **不吞掉「模型没接通」这件事。** 失败返回空串 ⇒ 整条路径退回离线态 ⇒
    认不出指标就**拒答**。拒答不是「降级成功」，它本来就是正确输出（`D-003`）；
    但「本来就没配模型」与「配了、这次没接通」是两回事，
@@ -44,8 +46,10 @@ import json
 import os
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -60,6 +64,10 @@ DEFAULT_NAME = "deepseek-chat"
 
 #: 同步请求路径上的超时。宁可退回离线拒答，也不让请求挂在那儿。
 TIMEOUT_S = 8
+# 模型的 max_tokens 约束不了整个 HTTP 响应。限制实际读取的字节，包括额外元数据。
+MAX_RESPONSE_BYTES = 64 * 1024
+# 同一请求可能多次调用 ask。保持其注入接口不变，截止时间只在本次调用上下文可见。
+_DEADLINE = ContextVar("model_deadline", default=None)
 #: 只可能回一条别名，几十个字符封顶。给 64 是留余量，不是留空间给它发挥。
 MAX_TOKENS = 64
 #: 模型说「认不出」的写法。它不在别名表里，所以就算原样透传也会被挡掉 ——
@@ -99,7 +107,7 @@ class ModelUnavailable(RuntimeError):
 class Provider:
     base_url: str
     name: str
-    api_key: str
+    api_key: str = field(repr=False)
 
     def redacted(self) -> dict:
         """可以写进日志与报告的那一份。**密钥只留长度。**"""
@@ -146,6 +154,58 @@ def provider_from_env():
     )
 
 
+def _remaining(deadline: float) -> float:
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise ModelUnavailable("归一超时")
+    return seconds
+
+
+def _read_body(response, deadline: float) -> bytearray:
+    body = bytearray()
+    while True:
+        _remaining(deadline)
+        # read1 至多读一次底层流，避免边等边拼直至收满整个上限。
+        chunk = response.read1(MAX_RESPONSE_BYTES + 1 - len(body))
+        if not chunk:
+            # HTTPResponse.read1 遇到提前 EOF 时可能直接返回空串。
+            if getattr(response, "length", None):
+                raise ModelUnavailable("响应体不完整")
+            return body
+        body.extend(chunk)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise ModelUnavailable("响应超过大小上限")
+
+
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("重复字段")
+    return obj
+
+
+def _content(body: bytearray) -> str:
+    # 只查传输完整性。指标是否可用仍由 parse_intent 的别名表裁决。
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_keys)
+        choices = data["choices"]
+        if data.get("error") is not None or not isinstance(choices, list) or len(choices) != 1:
+            raise ValueError
+        choice = choices[0]
+        message = choice["message"]
+        if (choice.get("finish_reason", "stop") != "stop"
+                or message.get("role", "assistant") != "assistant"
+                or message.get("refusal") or message.get("tool_calls") or message.get("function_call")):
+            raise ValueError
+        text = message["content"].strip()
+        if not text or len(text.splitlines()) != 1:
+            raise ValueError
+        text.encode("utf-8")  # JSON 转义里也可能有孤立的代理字符。
+        return text
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        raise ModelUnavailable("响应不是预期的形状") from None
+
+
 def _post(provider: Provider, system: str, user: str) -> str:
     payload = {
         "model": provider.name,
@@ -157,31 +217,35 @@ def _post(provider: Provider, system: str, user: str) -> str:
             {"role": "user", "content": user},
         ],
     }
-    req = urllib.request.Request(
-        provider.base_url + "/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "User-Agent": USER_AGENT,
-            "content-type": "application/json",
-            "Authorization": "Bearer " + provider.api_key,
-        },
-        method="POST",
-    )
+    deadline = _DEADLINE.get()
+    if deadline is None:
+        deadline = monotonic() + TIMEOUT_S
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-            body = r.read().decode("utf-8", "replace")
+        req = urllib.request.Request(
+            provider.base_url + "/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"User-Agent": USER_AGENT, "content-type": "application/json"},
+            method="POST",
+        )
+        # 只把密钥给配置的端点。urllib 默认会复制普通头到重定向请求。
+        req.add_unredirected_header("Authorization", "Bearer " + provider.api_key)
+        with urllib.request.urlopen(req, timeout=_remaining(deadline)) as r:
+            if getattr(r, "url", req.full_url) != req.full_url:
+                raise ModelUnavailable("端点发生重定向")
+            if getattr(r, "status", 200) != 200:
+                raise ModelUnavailable("响应状态异常")
+            body = _read_body(r, deadline)
+    except ModelUnavailable:
+        raise
     except urllib.error.HTTPError as e:
-        # ⚠️ **只带状态码，不带响应体。** 响应体里可能回显请求内容，
-        #    而请求内容里有整张别名表和用户的问题；错误信息会进响应给调用方看。
+        # HTTPError 也持有响应流。关闭它，避免把可能回显密钥或题面的内容读入日志。
+        e.close()
         raise ModelUnavailable("HTTP " + str(e.code)) from None
     except Exception as e:
         raise ModelUnavailable(type(e).__name__) from None
 
-    try:
-        data = json.loads(body)
-        return str(data["choices"][0]["message"]["content"])
-    except Exception:
-        raise ModelUnavailable("响应不是预期的形状") from None
+    _remaining(deadline)
+    return _content(body)
 
 
 def ask(provider: Provider, aliases, question: str) -> str:
@@ -210,12 +274,21 @@ class Asker:
         self.consulted = False
         #: 调了但没问上的原因。`None` = 没这回事。
         self.error = None
+        self._deadline = monotonic() + TIMEOUT_S
 
     def __call__(self, question: str) -> str:
         self.consulted = True
+        if self.error:
+            return ""
+        token = _DEADLINE.set(self._deadline)
         try:
-            return ask(self.provider, self.aliases, question)
+            _remaining(self._deadline)
+            result = ask(self.provider, self.aliases, question)
+            _remaining(self._deadline)
+            return result
         except ModelUnavailable as e:
             self.error = str(e)
             # 空串 ⇒ `parse_intent` 那句 `if guess and ...` 直接跳过 ⇒ 拒答。
             return ""
+        finally:
+            _DEADLINE.reset(token)

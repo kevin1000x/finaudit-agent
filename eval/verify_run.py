@@ -17,12 +17,12 @@
 - `N-78`：评测臂不传 `ask_model`，于是 `frozen-01` 的分数是「关掉说法归一之后」的分数。
 
 ⇒ 本运行器**走 `service.api` 那一套数据源与模型装配**，不自己造一份，
-并把「这一跑到底接没接上模型」写进报告（`model_wired`）。
-没接上就明说，**不把一次离线跑的分数报成线上的分数**。
+逐题记录是否尝试归一及调用错误。`model_wired` 只在实际调用过且全程无调用错误时成立，
+不保证返回的候选被别名表采纳。部分失败时请一并查看 `model_note`。
 
 用法：
-    python -m eval.verify_run --suite frozen-03
-    python -m eval.verify_run --suite frozen-03 --report eval/runs/
+    python -m eval.verify_run --suite frozen-04
+    python -m eval.verify_run --suite frozen-04 --report eval/runs/
 """
 
 from __future__ import annotations
@@ -197,16 +197,11 @@ def judge_case(case: dict, report) -> dict:
 def run_suite(suite_dir: Path) -> dict:
     """跑一整套。**数据源与模型装配走 `service.api`，不自己造一份。**"""
     from agent.verify import read_input
-    from service import api
+    from service import api, model
 
     registry = api._registry()
     source = api._pick_source()
     provider = api._provider()
-    asker = None
-    if provider is not None:
-        from service import model
-
-        asker = model.Asker(provider, api._aliases())
 
     results: list = []
     voided: list = []
@@ -217,14 +212,30 @@ def run_suite(suite_dir: Path) -> dict:
         if str(case.get("voided", "")).strip():
             voided.append({"id": case.get("id"), "reason": str(case["voided"]).strip()})
             continue
+        # 一题对应一次 /verify。错误和超时预算只在同一道题的声明之间共享。
+        # 换行是声明边界，交给 read_input 处理，不能按判分用的规则抹平。
+        asker = model.Asker(provider, api._aliases()) if provider is not None else None
         report = read_input(
-            _normalize(case.get("conclusion")),
+            case["conclusion"],
             registry,
             source=source,
             ask_model=asker,
         )
-        results.append(judge_case(case, report))
+        result = judge_case(case, report)
+        result["model_consulted"] = asker is not None and asker.consulted
+        result["model_note"] = asker.error if asker is not None else None
+        results.append(result)
 
+    consulted = sum(r["model_consulted"] for r in results)
+    errors = [r for r in results if r["model_note"] is not None]
+    note = None
+    if errors:
+        note = (
+            f"{consulted} 题调用模型，其中 {len(errors)} 题有调用失败。"
+            f"首个错误来自 {errors[0]['id']}，{errors[0]['model_note']}"
+        )
+    elif provider is not None and not consulted:
+        note = "已配置模型，本轮未调用"
     passed = sum(1 for r in results if r["passed"])
     authored = len(results) + len(voided)
     void_ratio = (len(voided) / authored) if authored else 0.0
@@ -239,8 +250,8 @@ def run_suite(suite_dir: Path) -> dict:
         "voided_cases": voided,
         # 🔴 `N-78` 的直接产物：这一跑到底接没接上模型，写在报告里。
         # 接不上不是错误，**把接不上的分数报成线上的分数才是**。
-        "model_wired": asker is not None and not asker.error,
-        "model_note": None if asker is None else (str(asker.error) or None),
+        "model_wired": consulted > 0 and not errors,
+        "model_note": note,
         "counts": {
             "authored": authored,
             "voided": len(voided),
@@ -253,12 +264,14 @@ def run_suite(suite_dir: Path) -> dict:
 
 
 def render(report: dict) -> str:
+    note = report.get("model_note")
+    if not report["model_wired"] and not note:
+        note = "本轮未配置模型，分数仅代表离线核查"
     L = [
         f"核查层评测 —— {report['suite']} @ {report['run_at']}",
         "",
         f"接上模型：{'是' if report['model_wired'] else '否'}"
-        + (f"（{report['model_note']}）" if report.get("model_note") else "")
-        + "　—— 没接上时，下面的分数是「关掉说法归一之后」的分数，不是线上的分数",
+        + (f"（{note}）" if note else ""),
         "",
         f"共出题 {report['counts']['authored']} 题（作废 {report['counts']['voided']}）："
         f"计分 {report['counts']['total']}，"
