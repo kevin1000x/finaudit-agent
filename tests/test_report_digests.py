@@ -202,3 +202,71 @@ def test_do_not_infer_an_empty_cell_from_zero_alone(check_export, state):
     assert answer.provenance[key].get("cell_state") == state
     definition = api._registry().definitions[answer.metric_id]
     assert render_answer(answer, definition).count("金额栏为空") == 3
+
+
+@pytest.mark.parametrize(("code", "year", "restated", "scope"), [
+    ("600519", 2023, 5, 120), ("600309", 2019, 6, 169),
+])
+def test_active_flags_reference_their_own_annual_report_pages(code, year, restated, scope):
+    _, body = api.verify_endpoint({"text": f"{code} {year}年毛利率91.96%，少数股东权益占比1%"})
+    expected = [
+        ("restated", "notes.restatement_flag", restated, "调整后"),
+        ("scope_change", "notes.consolidation_scope_change", scope, None),
+    ]
+    for idx, (flag, key, page, column) in enumerate(expected):
+        answer = body["report"]["claims"][idx]["answer"]
+        assert not answer["refused"] and answer["flags"] == [flag]
+        assert key not in answer["inputs"] and key not in answer["provenance"]
+        assert answer["flag_inputs"] == {
+            flag: {key: {"value": "是", "page": page, "column_header": column, "cell_state": "VALUE_PRESENT"}},
+        }
+        snippet = body["evidence"][idx]
+        section = snippet.split("可比性标记（", 1)[1].split("\n\n", 1)[0]
+        assert f"年报第 {page} 页" in section
+        if column:
+            assert f"「{column}」列" in section
+        else:
+            assert "None" not in section and "合并范围" in section
+        assert snippet in body["page"]
+
+
+@pytest.mark.parametrize("broken", [None, {"page": True}, {"page": 0}, {"page": 5, "cell_state": "EMPTY_CELL"}])
+def test_active_warning_without_an_auditable_location_cannot_be_published(check_export, broken):
+    doc, run = check_export
+    field = "notes.restatement_flag"
+    if broken is None:
+        del doc["provenance"][field]
+    else:
+        doc["provenance"][field].update(broken)
+    result = run("毛利率")
+    assert result.refused and result.refusal["source"] == "answer:标记出处"
+    assert field in result.refusal["detail"] and result.value is None
+
+
+def test_flag_evidence_is_scoped_to_the_evaluated_triggers(check_export):
+    doc, run = check_export
+    doc["rows"][0]["notes.restatement_flag"] = False
+    answer = run("毛利率")
+    assert not answer.refused and answer.flags == [] and answer.to_dict()["flag_inputs"] == {}
+    doc["rows"][0]["notes.restatement_flag"] = True
+    answer = run("毛利率")
+    serialized = answer.to_dict()
+    serialized["flag_inputs"]["restated"]["notes.restatement_flag"]["page"] = 99
+    assert answer.flag_inputs["restated"]["notes.restatement_flag"]["page"] == 5
+
+
+@pytest.mark.parametrize("column", [None, "", "营业收入", "2023年度"])
+def test_restatement_needs_the_header_it_was_meant_to_find(check_export, column):
+    doc, run = check_export
+    doc["provenance"]["notes.restatement_flag"]["column_header"] = column
+    answer = run("毛利率")
+    assert answer.refused and answer.refusal["source"] == "answer:标记出处"
+
+
+def test_a_financial_amount_in_the_notes_still_requires_a_column(check_export):
+    doc, run = check_export
+    key = "notes.nonrecurring_pl_net_attributable_to_parent"
+    doc["rows"][0][key] = "1.00"
+    doc["provenance"][key] = {"page": 5, "column_header": None, "cell_state": "VALUE_PRESENT"}
+    result = run("扣非归母净利润")
+    assert result.refused and result.refusal["source"] == "answer:取数出处"

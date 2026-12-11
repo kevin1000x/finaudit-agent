@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from extractor.formula import evaluate_formula, field_refs, parse_formula
+from extractor.notes import RESTATEMENT_HEADERS
 from extractor.pipeline import PLACEHOLDER_TEXTS
 from extractor.record import CellState, RetrievalOutcome
 from semantic_layer import dsl
@@ -176,7 +177,7 @@ def _row_key(row):
 def _matches_location(field_name: str, where: dict, row: dict, year: int) -> bool:
     """年报页码之外，校验列头中明确标出的年度与已声明的单元格状态。"""
     page, column = where.get("page"), where.get("column_header")
-    if type(page) is not int or page <= 0 or not isinstance(column, str) or not column.strip():
+    if type(page) is not int or page <= 0:
         return False
     if "cell_state" in where:
         state = where["cell_state"]
@@ -187,6 +188,14 @@ def _matches_location(field_name: str, where: dict, row: dict, year: int) -> boo
                 return False
         elif state != CellState.VALUE_PRESENT.name or row.get(field_name) is None:
             return False
+    # 与抽取器的 NOTE_CHECKBOX、COLUMN_HEADER_PRESENCE 分别对应。
+    # 附注中的金额仍需定位到列，只有实际勾选项没有列头。
+    if field_name in {"notes.consolidation_scope_change", "notes.business_combination_type"}:
+        return "column_header" in where and column is None
+    if not isinstance(column, str) or not column.strip():
+        return False
+    if field_name == "notes.restatement_flag":
+        return "".join(column.split()) in RESTATEMENT_HEADERS
 
     # 同比增长率的上期比较金额来自当年报表列示的上年列。
     prior = field_name.endswith("_prior_as_presented")
@@ -504,6 +513,8 @@ class Answer:
     #: `G4`（2026-09-09，`D-038` 同一条原理的第四处）：
     #: `{"entity_count", "names", "sha256"}`，只在「说认不出这家公司」时带。
     entity_snapshot: Any = None
+    #: 已触发标记 → 条件字段 → 取值与出处。独立于公式输入，不能参与数值复算。
+    flag_inputs: dict = field(default_factory=dict)
 
     @property
     def refused(self) -> bool:
@@ -521,6 +532,10 @@ class Answer:
             "refused": self.refused,
             "refusal": dict(self.refusal, detail=refusal_reason(self)) if self.refusal else None,
             "flags": list(self.flags),
+            "flag_inputs": {
+                name: {path: dict(item) for path, item in fields.items()}
+                for name, fields in self.flag_inputs.items()
+            },
             "deferred_flags": list(self.deferred_flags),
             "evidence": dict(self.evidence),
             "gate": self.gate,
@@ -846,7 +861,8 @@ def answer_question(
     # 每一条 trigger —— 漏掉它们，闸门声称的「单调前置」在这条分支上不成立。
     # 2026-09-04 独立复核实测：同一个未声明字段，单独送闸门被拒，
     # 写进 flag trigger 就被读出来了，标记还会进人读渲染的「可比性标记」一节。
-    trees += [dsl.parse_condition(f.trigger).tree for f in defn.flags if f.trigger]
+    flag_trees = [(f.name, dsl.parse_condition(f.trigger).tree) for f in defn.flags if f.trigger]
+    trees += [tree for _, tree in flag_trees]
 
     # 🔴 **一个 `GateRequest`，装这一次会被求值的全部树。**
     #    2026-09-05 独立复核发现：此前这里逐棵送闸门，而下面送进 `execute()` 的是
@@ -939,6 +955,22 @@ def answer_question(
     # 而执行哈希的定义（`D-038`）是「这一次拿什么算出了什么」。
     出处 = getattr(source, "provenance", None) or {}
     provenance = {p: dict(出处[p]) for p in inputs if p in 出处}
+    flag_inputs = {}
+    for name, trigger in flag_trees:
+        if name not in flags:
+            continue
+        paths = sorted({node.path for node in _walk_tree(trigger) if isinstance(node, dsl.FieldRef)})
+        for path in paths:
+            if getattr(source, "is_real", False) and path not in 出处:
+                return _refused(
+                    intent, digest,
+                    Refusal(RefusalCode.UNAVAILABLE, f"无法核实可比性标记所用字段 {path} 的年报出处。",
+                            metric_id=defn.metric_id, source="answer:标记出处"),
+                    dict(base), "passed",
+                )
+            flag_inputs.setdefault(name, {})[path] = {
+                "value": _shown(source.row.get(path)), **出处.get(path, {}),
+            }
 
     evidence = dict(base)
     evidence["execution_hash"] = _sha256_text(
@@ -963,6 +995,7 @@ def answer_question(
         period=intent.period,
         value=value,
         flags=sorted(flags),
+        flag_inputs=flag_inputs,
         deferred_flags=sorted(comparison_scoped_flags(defn)),
         evidence=evidence,
         gate="passed",
@@ -1028,7 +1061,9 @@ def _input_lines(defn, inputs: dict, provenance: dict | None = None) -> list:
         where = (provenance or {}).get(path)
         if where:
             出处 = "年报第 " + str(where["page"]) + " 页"
-            if where.get("column_header"):
+            if path == "notes.restatement_flag":
+                出处 += "，查找「" + str(where["column_header"]) + "」列"
+            elif where.get("column_header"):
                 出处 += "「" + str(where["column_header"]) + "」列"
             out.extend(wrap(出处, indent="        "))
             if where.get("cell_state") == CellState.EMPTY_CELL.name:
@@ -1103,6 +1138,10 @@ def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = No
         L.append("可比性标记（不影响算不算得出，影响能不能跨期比）")
         for name in answer.flags:
             L.extend(wrap("· " + str((flag_descriptions or {}).get(name) or name)))
+            if fields := answer.flag_inputs.get(name):
+                values = {path: item["value"] for path, item in fields.items()}
+                locations = {path: item for path, item in fields.items() if "page" in item}
+                L.extend(_input_lines(defn, values, locations))
         for name in answer.deferred_flags:
             L.extend(
                 wrap("· " + str((flag_descriptions or {}).get(name) or name) + "（要有比较期才判得了）")
