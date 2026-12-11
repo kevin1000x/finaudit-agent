@@ -460,17 +460,39 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
             "要么设一个令牌，要么绑回环地址（127.0.0.1）只给本机用。"
         )
 
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("重复字段")
+        return obj
+
+    def invalid_constant(value):
+        raise ValueError("不接受非有限数")
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def _send(self, status: int, body: dict):
-            # `surrogatepass` 同上：题面会原样回显进响应体，
-            # 这一处崩掉的后果最重 —— **连响应都发不出去**（客户端看到的是
-            # `RemoteDisconnected`，不是一个 4xx）。
-            raw = json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            # 题面可能含孤立代理字符。把它转义回 JSON，保持 UTF-8 字节合法。
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8", "backslashreplace")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(raw)
+            except ConnectionError:
+                # 页面切换或输入变化会取消进行中的请求。
+                self.close_connection = True
+
+        def _route(self):
+            # 只认单独运行与挂载在 /audit 这两个入口，不按任意后缀分发。
+            return self.path.partition("?")[0].removesuffix("/").removeprefix("/audit")
+
+        def _not_found(self):
+            self._send(404, {"detail": "只有 GET /coverage、POST /verify 与 POST /answer"})
 
         def _ok(self) -> bool:
             """鉴权。**失败给 401，不给 200 + 拒答。**
@@ -486,29 +508,53 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
         def do_GET(self):
             if not self._ok():
                 return
-            if self.path.rstrip("/").endswith("/coverage"):
+            if self._route() == "/coverage":
                 self._send(*coverage_endpoint())
             else:
-                self._send(
-                    404,
-                    {"detail": "只有 GET /coverage、POST /verify 与 POST /answer"},
-                )
+                self._not_found()
 
         def do_POST(self):
             if not self._ok():
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
-            try:
-                payload = json.loads(raw.decode("utf-8")) if raw else None
-            except Exception:
-                self._send(400, {"detail": "请求体不是合法 JSON"})
-                return
-            # `D-041`：`/verify` 是那一个输入框；`/answer` 留着，评测臂打的是它。
-            if self.path.rstrip("/").endswith("/verify"):
-                self._send(*verify_endpoint(payload))
+            route = self._route()
+            if route == "/verify":
+                endpoint, limit = verify_endpoint, MAX_VERIFY_BYTES
+            elif route == "/answer":
+                endpoint, limit = answer_endpoint, MAX_QUESTION_BYTES
             else:
-                self._send(*answer_endpoint(payload))
+                return self._not_found()
+
+            # 单线程运行器只支持固定长度，检查必须早于 read，尤其不能传入负数。
+            if "Transfer-Encoding" in self.headers:
+                return self._send(400, {"detail": "不支持 Transfer-Encoding，请提供 Content-Length"})
+            sizes = self.headers.get_all("Content-Length", [])
+            if not sizes:
+                return self._send(411, {"detail": "缺少 Content-Length"})
+            size = sizes[0].strip(" \t")
+            if len(sizes) != 1 or not size.isascii() or not size.isdecimal():
+                return self._send(400, {"detail": "Content-Length 应为单个十进制字节数"})
+            size = size.lstrip("0")
+            if not size:
+                return self._send(400, {"detail": "请求体不能为空"})
+            # 一个 ASCII 字符可转义为六字节。另给 JSON 外壳留余量，
+            # 业务入口仍按解码后的题面检查。先比位数，避免转换超长整数。
+            max_bytes = 6 * limit + 128
+            if len(size) > len(str(max_bytes)) or int(size) > max_bytes:
+                return self._send(413, {"detail": f"请求体超过 {max_bytes} 字节"})
+
+            length = int(size)
+            try:
+                raw = self.rfile.read(length)
+            except TimeoutError:
+                return self._send(408, {"detail": "读取请求体超时"})
+            if len(raw) != length:
+                return self._send(400, {"detail": "请求体短于声明的 Content-Length"})
+            try:
+                payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields,
+                                     parse_constant=invalid_constant)
+            except (ValueError, RecursionError):
+                return self._send(400, {"detail": "请求体须为合法 UTF-8 JSON，且字段不能重复"})
+            self._send(*endpoint(payload))
 
         def log_message(self, *args):
             # 不打访问日志。**问题字符串是用户输入**，打进日志就等于开始留存它，
