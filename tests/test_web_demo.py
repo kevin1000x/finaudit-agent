@@ -1,0 +1,112 @@
+"""从原始 HTTP 请求走本地演示页的鉴权、流式传输与证据渲染。"""
+
+import io
+import json
+from http.client import HTTPResponse
+from importlib.util import find_spec
+from types import SimpleNamespace
+
+import pytest
+
+from service import api
+
+
+HOST = "127.0.0.1:8100"
+QUESTION = "贵州茅台 2023 年毛利率是多少？"
+
+
+class Wire:
+    """不占端口的连接。写响应时保留每一次 sendall，验证计算前就有进度。"""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.sent = bytearray()
+
+    def settimeout(self, seconds):
+        pass
+
+    def makefile(self, *args):
+        return io.BytesIO(self.raw)
+
+    def sendall(self, raw):
+        self.sent.extend(raw)
+
+
+def request(path, payload=None, *, key="", host=HOST, origin="http://" + HOST,
+            content_type="application/json", wire=None):
+    from service.__main__ import Demo
+
+    method = "GET" if payload is None else "POST"
+    raw = json.dumps(payload).encode() if payload is not None else b""
+    head = (
+        f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+        f"Content-Length: {len(raw)}\r\nContent-Type: {content_type}\r\n"
+        f"{api.TOKEN_HEADER}: {key}\r\n\r\n"
+    )
+    wire = wire or Wire(b"")
+    wire.raw = head.encode() + raw
+    Demo(wire, ("127.0.0.1", 1234), SimpleNamespace(server_port=8100))
+    response = HTTPResponse(Wire(bytes(wire.sent)))
+    response.begin()
+    return response.status, response.headers, response.read()
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.delenv(api.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(api, "_provider", lambda: None)
+
+
+def test_local_entry_point():
+    assert find_spec("service.__main__") is not None, "需可直接执行 python -m service"
+
+
+@pytest.mark.parametrize("text", [QUESTION, "贵州茅台 2023 年净利率 50.6%。", "000651 2023 年毛利率是多少？"])
+def test_stream_uses_the_original_page_and_sends_progress_before_work(text, monkeypatch):
+    original = api.read_input
+    payload = {"text": text}
+    expected = api.verify_endpoint(payload)[1]
+    wire = Wire(b"")
+
+    def checked(*args, **kwargs):
+        assert b'"progress"' in wire.sent
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(api, "read_input", checked)
+    status, headers, raw = request("/verify/stream", payload, wire=wire)
+    assert status == 200 and headers.get_content_type() == "application/x-ndjson"
+    assert headers["Cache-Control"] == "no-store"
+    first, second, result = map(json.loads, raw.splitlines())
+    assert first["progress"] and second["progress"] != first["progress"]
+    assert result["page"] == expected["page"]
+
+
+def test_assets_do_not_contain_credentials_and_data_requires_token(monkeypatch):
+    key = "only-in-the-header"
+    monkeypatch.setenv(api.TOKEN_ENV, key)
+    for path, mime in (("/", "text/html"), ("/demo.js", "text/javascript"), ("/demo.css", "text/css")):
+        status, headers, raw = request(path)
+        assert status == 200 and headers.get_content_type() == mime
+        assert key.encode() not in raw
+        assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+        assert headers["Referrer-Policy"] == "no-referrer"
+    assert request("/coverage")[0] == 401
+    assert json.loads(request("/coverage", key=key)[2]) == api.coverage_endpoint()[1]
+    payload = {"text": QUESTION}
+    assert request("/verify/stream", payload, key="wrong")[0] == 401
+    assert request("/verify/stream", payload, key=key)[0] == 200
+
+
+def test_bad_input_never_starts_a_stream():
+    for payload in ({}, {"text": " "}, {"text": "年" * 3000}, {"text": "a" * 60000}):
+        status, headers, raw = request("/verify/stream", payload)
+        assert status in (400, 413)
+        assert headers.get_content_type() == "application/json"
+        assert json.loads(raw)["detail"]
+
+
+def test_local_only_known_paths_and_same_origin():
+    assert request("/", host="other.example")[0] == 403
+    assert request("/../api.py")[0] == 404
+    assert request("/verify/stream", {"text": QUESTION}, origin="https://other.example")[0] == 403
+    assert request("/verify/stream", {"text": QUESTION}, content_type="text/plain")[0] == 415

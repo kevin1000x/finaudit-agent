@@ -372,6 +372,11 @@ def verify_endpoint(payload) -> tuple:
     与「字符串太长」两种。认不出指标、没有这家公司、核不了 —— 全是
     **200 + 一份说清为什么的核查报告**（`D-003`）。
     """
+    return _verify(payload)
+
+
+def _verify(payload, progress=None) -> tuple:
+    """本地演示和 /verify 共用整个核查过程。只有演示页订阅进度。"""
     if not isinstance(payload, dict):
         return 400, {"detail": "请求体要是一个 JSON 对象，且带一个 text 字段"}
     # `D-010` 边界补充：**只收一段话**。不收文件、不收结构化载荷、不落盘。
@@ -383,12 +388,17 @@ def verify_endpoint(payload) -> tuple:
     if len(text.encode("utf-8", "surrogatepass")) > MAX_VERIFY_BYTES:
         return 400, {"detail": "text 太长（上限 " + str(MAX_VERIFY_BYTES) + " 字节）"}
 
+    if progress:
+        progress("输入已校验，正在核对口径与数据。")
+
     provider = _provider()
     asker = model.Asker(provider, _aliases()) if provider is not None else None
 
     report = read_input(
         " ".join(text.split()), _registry(), source=_pick_source(), ask_model=asker
     )
+    if progress:
+        progress(f"已按{report.read_as.value}处理，正在生成证据页。")
     body = {
         "report": report.to_dict(),
         # 逐字是 `render_report()` 的输出。**不另写一版**（`D-032`）。

@@ -23,3 +23,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+knowledge = ["sources/*.txt"]
+service = ["demo.html", "demo.css", "demo.js"]

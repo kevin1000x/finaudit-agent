@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>财报结论核查 · FinAudit</title>
+<link rel="stylesheet" href="/demo.css">
+<script src="/demo.js" defer></script>
+<header>
+  <strong>FinAudit</strong>
+  <span>本机复核</span>
+</header>
+<main>
+  <h1>财报结论核查</h1>
+  <p>从公开年报核对指标口径、金额和页码。仅输入公开信息，配置了模型时可能会调用该模型。</p>
+  <form id="auth" hidden autocomplete="off">
+    <label>本机服务令牌 <input id="key" type="password" required autocomplete="off"></label>
+    <button>读取覆盖范围</button>
+  </form>
+  <section aria-label="覆盖范围" id="coverage" hidden>
+    <div id="real"></div>
+    <details>
+      <summary>查看合成样例</summary>
+      <div id="synthetic"></div>
+    </details>
+    <p id="notice"></p>
+  </section>
+  <form id="query" autocomplete="off" hidden>
+    <label for="text">财务问题或待核查的结论</label>
+    <textarea id="text" required rows="3" maxlength="8000"
+              placeholder="例如，贵州茅台 2023 年毛利率是多少？"></textarea>
+    <div class="actions">
+      <button type="button" class="secondary" id="example">填入对照示例</button>
+      <button id="submit">开始核查</button>
+    </div>
+  </form>
+  <p role="status" id="status">正在读取覆盖范围…</p>
+  <noscript>请启用 JavaScript 以运行本机核查页。</noscript>
+  <article hidden id="result">
+    <div class="actions">
+      <h2>核查结果与证据</h2>
+      <button class="secondary" id="share">生成复算链接</button>
+    </div>
+    <div id="link" hidden>
+      <label for="url">复制链接前请确认原文可以公开。链接包含完整输入，接收方须自行运行本机服务。</label>
+      <input readonly id="url">
+    </div>
+    <p id="model" hidden></p>
+    <pre id="page"></pre>
+  </article>
+</main>
+</html>
