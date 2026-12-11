@@ -1,0 +1,70 @@
+"""识别题面中会改变取数的限定。只拒绝无法核对的口径，不据此改选指标或公式。"""
+
+from __future__ import annotations
+
+import re
+
+from extractor.formula import BinOp, Ref, parse_formula
+from semantic_layer.definition import MetricDefinition
+
+
+# 相对时间可能与年报年份同时出现。「2023 年报披露的上年」不可取 2023 年本期列。
+PERIOD_WORDS = (
+    "上年同期", "去年同期", "上一年度", "前一年度", "上一年", "前一年", "上一期", "前一期",
+    "上年", "去年", "前年",
+    "今年", "明年", "往年", "同期", "上期", "期初", "年初",
+)
+_SCOPE = re.compile(r"母公司|子公司|单体|个别(?:财务)?报表|非合并|未合并|不合并")
+_ATTRIBUTION = re.compile(r"归属(?:于)?母公司(?:所有者|股东)?")
+_BASIS_MARKER = re.compile(r"分母|营业总收入")
+
+
+def period_marker(text: str) -> str | None:
+    compact = "".join(text.split())
+    return next((word for word in PERIOD_WORDS if word in compact), None)
+
+
+def separate_scope(text: str) -> str | None:
+    """「归属于母公司股东」限定利润归属，不指向母公司单体报表。"""
+    match = _SCOPE.search(_ATTRIBUTION.sub("", "".join(text.split())))
+    return match.group() if match else None
+
+
+def basis_marker(text: str) -> str | None:
+    match = _BASIS_MARKER.search("".join(text.split()))
+    return match.group() if match else None
+
+
+def _denominator(definition: MetricDefinition) -> str | None:
+    """只核对注册公式最外层除法的单字段分母，按定义的报表行名比对。"""
+    try:
+        tree = parse_formula(definition.formula or "")
+    except ValueError:
+        return None
+    if isinstance(tree, BinOp) and tree.op == "/" and isinstance(tree.right, Ref):
+        for field in definition.source_fields:
+            if field.id == tree.right.path and field.line_item:
+                return field.line_item.partition("——")[0].strip()
+    return None
+
+
+def denominator_conflict(text: str, definition: MetricDefinition) -> str | None:
+    if not basis_marker(text):
+        return None
+    compact = "".join(text.split())
+    label = _denominator(definition)
+    if label == "营业收入" and "营业总收入" in compact:
+        return f"「{definition.display_name}」定义的分母是「营业收入」，不能改用「营业总收入」。"
+    if "分母" not in compact:
+        return None
+    if not label:
+        return f"不能从「{definition.display_name}」的登记公式确认题面指定的分母。"
+    # 两边都查，避免把「非流动负债合计」当成「流动负债合计」或漏掉「营业收入净额」。
+    item = re.escape(label)
+    explicit = re.compile(
+        rf"(?:^|[年度的（(，,])(?:以|用|按|把|将|采用)?{item}(?:为|作为|作|当作)分母"
+        rf"|分母(?:为|是|用|取|采用|[:：=]){item}(?=$|[）)。！？?])"
+    )
+    if compact.count("分母") == 1 and explicit.search(compact):
+        return None
+    return f"「{definition.display_name}」的登记分母是「{label}」。题面指定的分母与它不一致或无法确认。"

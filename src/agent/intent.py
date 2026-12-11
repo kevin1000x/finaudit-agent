@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
+from .qualifiers import denominator_conflict, period_marker, separate_scope
 from .quantities import HEADING_UNIT
 
 __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
@@ -379,6 +380,20 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
             f"题面里的「{partial}」指向比年度更细的期间。本路径仅支持年度口径。",
         )
 
+    scope_refusal = None
+    if scope := separate_scope(q):
+        scope_refusal = Refusal(
+            RefusalCode.INTENT_INCOMPLETE,
+            f"题面含有「{scope}」限定。现有合并报表数据不能用于核对单体或其他主体的口径。",
+        )
+        if not aliases:  # 不把未知的单体口径交给指标归一模型。
+            return scope_refusal
+    if other := period_marker(q):
+        return Refusal(
+            RefusalCode.INTENT_INCOMPLETE,
+            f"题面含有「{other}」限定，不能直接取年报本期或期末值。请明确要核对的年度与时点。",
+        )
+
     alias = max(aliases, key=len, default=None)
     source = "alias_table"
     if alias is None and ask_model is not None:
@@ -396,6 +411,10 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
             "这句话里没有我认得出的指标名。下面列着当时全部可用的叫法，"
             "你要问的那个不在里面。",
         )
+
+    definition = registry.definitions.get(registry.by_alias[alias])
+    if definition and (conflict := denominator_conflict(q, definition)):
+        return Refusal(RefusalCode.INTENT_INCOMPLETE, conflict)
 
     entities = explicit_entities(q, entity_names)
     periods = sorted({int(y) for y in _PERIOD.findall(q)})
@@ -447,6 +466,9 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
                 "题面里出现多家公司：" + 名单 + "。本路径只处理单主体，不替提问者选一家。",
             )
 
+    # 保留简称边界处的原始诊断，如「某某有限公司子公司」不能归到某某。
+    if scope_refusal is not None:
+        return scope_refusal
     if not entities:
         # ⚠️ 措辞分两种。`h2-02` 的盲审有两个人被旧措辞误导过：
         # 题面里明明写着「华鑫科技」，而系统回「题面里没有主体」——

@@ -41,6 +41,7 @@ from enum import Enum
 from semantic_layer.explain import wrap
 
 from .answer import Answer, answer_question, refusal_reason, render_answer
+from .qualifiers import PERIOD_WORDS, basis_marker, period_marker, separate_scope
 from .quantities import AMOUNT, HEADING_UNIT, SCALE, SPLIT_CURRENCY, UNIT_PATTERN
 from .intent import (
     _AMBIGUOUS_PREFIX,
@@ -119,7 +120,7 @@ class ReadAs(Enum):
 #: ⚠️ 顺带把另一处同形的坑也堵了：`分别是 1,2` 原先会被切成两段、
 #: 两个数各自被判一次 —— 而 `numbers_in()` 抬头写死了「一句话里剩下两个数时
 #: 不挑一个」。不切之后它们落在同一段，由 `extra` 兜成 `NOT_COVERED`。
-_SPLIT = re.compile(r"(?:[。；;！？?\n，]|!(?!\s*=)|(?<![0-9]),|,(?![0-9]))+")
+_SPLIT = re.compile(r"[（(）)]|(?:[。；;！？?\n，]|!(?!\s*=)|(?<![0-9]),|,(?![0-9]))+")
 
 #: 数值。**逗号分组**（`1,477`）要在小数点之前一并吃掉，
 #: 否则 `1,477.5` 会被切成 `1` 与 `477.5` 两个数 —— 两个都是假的。
@@ -372,7 +373,21 @@ def split_segments(text: str) -> list:
     """
     text = SPLIT_CURRENCY.sub(r"\1 ", _normalize_lines(text))
     text = _CONTINUATION.sub(" ", text)
-    return [s.strip() for s in _SPLIT.split(text) if s.strip()]
+    # 括号中的逗号或换行不能拆掉声明的口径说明。按深度处理嵌套，保留原文。
+    segments = []
+    start = depth = 0
+    for mark in _SPLIT.finditer(text):
+        if mark.group() in "（(":
+            depth += 1
+        elif mark.group() in "）)":
+            depth = max(0, depth - 1)
+        elif not depth:
+            if segment := text[start:mark.start()].strip():
+                segments.append(segment)
+            start = mark.end()
+    if tail := text[start:].strip():
+        segments.append(tail)
+    return segments
 
 
 #: 一次请求最多核几条。**这不是礼貌边界，是一道真的闸门。**
@@ -404,26 +419,6 @@ class _Blocked:
 
     why: str
 
-
-#: 相对时间。写了它的一句话说的**不是**前一句那一年：
-#: 「贵州茅台 2023 年毛利率 91.96%，去年毛利率 91.87%」的第二条说的是 2022。
-#: 承接 2023 就是拿 2023 的数去否定一条关于 2022 的声明 —— 2026-11-01 实测判了 ❌。
-#: 与 `_DELTA_WORDS` 同一条理由：只用于拒答方向，漏收的后果是退回原来的承接。
-#: 长的排前面：命中的词要原样印进理由，「上年同期」不能只印出「上年」。
-_RELATIVE_PERIOD_WORDS = (
-    "上年同期",
-    "去年同期",
-    "上一年度",
-    "上一年",
-    "上年",
-    "去年",
-    "前年",
-    "今年",
-    "明年",
-    "往年",
-    "同期",
-    "上期",
-)
 
 #: 指标名前面出现时，**单独成不了一个主体**的词：指代、连接、同一期间的限定。
 #:
@@ -469,7 +464,7 @@ def _subject_written(seg: str, registry) -> str | None:
         return None
     head = _ENTITY.sub(" ", _PERIOD.sub(" ", seg[:锚]))
     原文 = " ".join(head.split())
-    for 词 in _SUBJECTLESS_WORDS + _RELATIVE_PERIOD_WORDS + _DELTA_WORDS:
+    for 词 in _SUBJECTLESS_WORDS + PERIOD_WORDS + _DELTA_WORDS:
         head = head.replace(词, " ")
     剩下 = "".join(
         ch
@@ -482,19 +477,6 @@ def _subject_written(seg: str, registry) -> str | None:
     if not any(not (片.isascii() and len(片) < 2) for 片 in 剩下.split()):
         return None
     return 原文
-
-
-def _relative_period_in(seg: str, registry) -> str | None:
-    """这一句写了相对时间吗（「去年」「上年同期」）。返回命中的那个词。
-
-    与 `_says_change()` 同一个做法：先把指标名挖掉，词要落在指标名之外。
-    """
-    alias, _near = _match_alias(registry, seg)
-    剩下 = seg.replace(alias, "") if alias else seg
-    for 词 in _RELATIVE_PERIOD_WORDS:
-        if 词 in 剩下:
-            return 词
-    return None
 
 
 def _period_in(seg: str):
@@ -740,6 +722,8 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     #: 写下的东西认不出或认不准时是 `_Blocked`，见那个类。
     ctx_entity = None
     ctx_period = None
+    # 独立标题的限定也约束下一条写全公司和年份的声明。沿用标题原文，便于复核。
+    headings = []
     #: 已经打出去几次问。见 `MAX_CHECKABLE_CLAIMS` 的注释。
     问过 = 0
 
@@ -758,9 +742,16 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         #    91.96%」跟在一句茅台后面时曾判 ✅ 一致 —— `own_e` 是 `None`，
         #    于是承接了茅台。认不出 ≠ 没写。
         生主体 = _subject_written(seg, registry) if own_e is None else None
-        相对 = _relative_period_in(seg, registry) if own_p is None else None
+        相对 = period_marker(seg)
+        范围 = separate_scope(seg)
+        分母 = basis_marker(seg) if stated is None else None
 
-        if own_e is AMBIGUOUS:
+        if 范围 or 分母:
+            # 独立标题也可能限定下一句的口径。不能只留下代码，丢掉报表范围或分母。
+            下一主体 = _Blocked(
+                "前文有「" + (范围 or 分母) + "」限定，请在同一句写明主体、指标和口径"
+            )
+        elif own_e is AMBIGUOUS:
             下一主体 = _Blocked(
                 "前面最近一次写主体的那句话里不止一家公司，或者公司名踩了边界，"
                 "我认不准是哪一家"
@@ -779,16 +770,16 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             下一期间 = _Blocked("前一句的「" + 非年度 + "」是比年度更细的期间")
         elif own_p is AMBIGUOUS:
             下一期间 = _Blocked("前面最近一次写期间的那句话写了不止一个年份，我不挑一个")
+        elif 相对:
+            下一期间 = _Blocked("前文的「" + 相对 + "」不能直接按本年或期末取数")
         elif own_p is not None:
             下一期间 = own_p
-        elif 相对:
-            下一期间 = _Blocked(
-                "前面最近一次写期间的那句话写的是「" + 相对 + "」，那是相对时间"
-            )
         else:
             下一期间 = ctx_period
 
         if stated is None:
+            if 范围 or 分母 or 相对 or 非年度:
+                headings.append(seg)
             # 这一句不可核，但主体与期间可能就写在它里面，留给后面用。
             ctx_entity, ctx_period = 下一主体, 下一期间
             claims.append(
@@ -846,12 +837,20 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             else:
                 前缀 += str(ctx_period) + "年 "
                 承.append("期间 " + str(ctx_period) + " 年")
+        有标题 = bool(headings)
+        if 有标题:
+            # 同一句同时带有主体与期间也不应冲掉上方的「母公司口径」。
+            前缀 += "，".join(headings) + "，"
+            承.append("前文限定「" + "，".join(headings) + "」")
+            headings.clear()
         asked = (前缀 + seg) if 前缀 else seg
         inherited = "、".join(承) + " 承自前一句" if 承 else None
 
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
         问过 += 1
 
+        if answer.refused and 有标题:
+            下一主体 = _Blocked("前面的口径限定尚未确认，不能沿用该主体直接核查")
         ctx_entity, ctx_period = 下一主体, 下一期间
 
         verdict, reason = _judge(answer, stated, registry, seg, extra)
