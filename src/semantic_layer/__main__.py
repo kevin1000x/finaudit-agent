@@ -4,7 +4,7 @@
 这不是可选项——wave 3 的三个批次计划并行往 metrics/ 写文件，
 只能做全目录校验的话会读到别的批次尚未写完的半成品并误判失败。
 
-退出码：有 Finding 时 1，无则 0。
+validate 退出码：有 Finding 时 1，无则 0，调用或词表错误为 2。
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # 判据要的是**换一种表达形式**，不是补一份说明文档 —— 见 `explain.py`。
     e = sub.add_parser("explain", help="把一份口径定义讲给人听（N-20 的表达形式）")
     e.add_argument("metric", help="metric_id 或定义文件路径")
-    e.add_argument("--metrics-dir", default="metrics")
+    e.add_argument("--metrics-dir", help="按指标名查找时默认 metrics，直接传定义文件时默认使用同目录词表")
 
     t = sub.add_parser("stats", help="陷阱元规则占比统计（§5.1 监控指标）")
     t.add_argument("paths", nargs="*", help="定义文件路径；省略则统计 --metrics-dir 下全部")
@@ -76,8 +76,14 @@ def _cmd_validate(args) -> int:
     if not paths:
         print(f"没有找到任何定义文件（--metrics-dir={args.metrics_dir}）", file=sys.stderr)
         return 2
-    vocab_path = Path(args.vocabulary) if args.vocabulary else DEFAULT_VOCABULARY_PATH
-    vocab = load_vocabulary(vocab_path)
+    vocab_path = (
+        Path(args.vocabulary) if args.vocabulary else Path(args.metrics_dir) / DEFAULT_VOCABULARY_PATH.name
+    )
+    try:
+        vocab = load_vocabulary(vocab_path)
+    except (OSError, ValueError) as exc:
+        print(f"词表不可用：{exc}", file=sys.stderr)
+        return 2
 
     results, defs = {}, {}
     for p in paths:
@@ -94,7 +100,7 @@ def _cmd_explain(args) -> int:
 
     target = Path(args.metric)
     if not target.exists():
-        target = Path(args.metrics_dir) / f"{args.metric}.yaml"
+        target = Path(args.metrics_dir or "metrics") / f"{args.metric}.yaml"
     if not target.exists():
         # 不做模糊匹配：猜错一份定义比找不到更糟 —— 读者会以为自己读的是另一个指标。
         print(f"找不到定义：{args.metric}（试过 {target}）", file=sys.stderr)
@@ -111,7 +117,7 @@ def _cmd_explain(args) -> int:
     if defn.parse_error:
         print(f"这份定义解析不了，先跑 validate：{defn.parse_error}", file=sys.stderr)
         return 2
-    print(render_explanation(defn, _flag_descriptions(args.metrics_dir)))
+    print(render_explanation(defn, _flag_descriptions(args.metrics_dir or target.parent)))
     return 0
 
 
@@ -121,17 +127,10 @@ def _flag_descriptions(metrics_dir: Path | str) -> dict:
     有它，可比性标记才能在人读输出里显示成中文而不是 `basis_version_mismatch`。
     读不到就返回空字典 —— 上游会退回打原名，**不编中文**。
     """
-    import yaml
-
-    path = Path(metrics_dir) / "_flags.yaml"
-    if not path.is_file():
+    try:
+        return load_vocabulary(Path(metrics_dir) / DEFAULT_VOCABULARY_PATH.name).descriptions
+    except (OSError, ValueError):
         return {}
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return {
-        f["name"]: f["description"]
-        for f in raw.get("flags", [])
-        if isinstance(f, dict) and f.get("name") and f.get("description")
-    }
 
 
 def _load_row(spec: str) -> dict:
@@ -167,8 +166,8 @@ def _cmd_resolve(args) -> int:
     )
 
     try:
-        registry = Registry.load(args.metrics_dir)
-    except ValueError as exc:
+        registry = Registry.load_for_query(args.metrics_dir)
+    except (OSError, ValueError) as exc:
         print(f"词表或定义目录不可用：{exc}", file=sys.stderr)
         return 2
 

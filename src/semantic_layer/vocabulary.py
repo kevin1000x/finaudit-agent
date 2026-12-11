@@ -48,6 +48,11 @@ class Vocabulary:
         return flag.scope if flag else None
 
     @property
+    def descriptions(self) -> dict[str, str]:
+        """证据页与口径校验使用同一份已校验词表。"""
+        return {name: flag.description for name, flag in self.flags.items()}
+
+    @property
     def definition_scoped(self) -> set[str]:
         return {n for n, f in self.flags.items() if f.scope == "definition"}
 
@@ -56,11 +61,29 @@ class Vocabulary:
         return {n for n, f in self.flags.items() if f.scope == "system"}
 
 
+class _VocabularyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        result = super().construct_mapping(node, deep)
+        if len(result) != len(node.value):
+            raise ValueError(f"词表第 {node.start_mark.line + 1} 行开始的映射含重复键")
+        return result
+
+
 def load_vocabulary(path: Path | str = DEFAULT_VOCABULARY_PATH) -> Vocabulary:
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    try:
+        raw = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_VocabularyLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}：词表 YAML 解析失败") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"{path}：词表顶层必须是映射")
-    entries = raw.get("flags") or []
+    entries = raw.get("flags")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{path}：flags 必须是非空列表")
+    version = raw.get("vocabulary_version", 0)
+    if isinstance(version, str) and version.isdecimal():
+        version = int(version)
+    if type(version) is not int or version < 0:
+        raise ValueError(f"{path}：vocabulary_version 必须是非负整数")
     flags: dict[str, Flag] = {}
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -71,6 +94,11 @@ def load_vocabulary(path: Path | str = DEFAULT_VOCABULARY_PATH) -> Vocabulary:
                 f"{path}：flag {entry.get('name', f'#{index + 1}')!r} 缺少必需键 {missing}。"
                 "五个键缺一即拒绝加载——补默认值会让漏写变成静默错误（OQ-02）。"
             )
+        for key in ("name", "description", "scope", "introduced_by"):
+            if not isinstance(entry[key], str) or not entry[key].strip():
+                raise ValueError(f"{path}：第 {index + 1} 个 flag 的 {key} 必须是非空文本")
+        if entry["name"] in flags:
+            raise ValueError(f"{path}：flag 名称重复：{entry['name']!r}")
         scope = entry["scope"]
         if scope not in _SCOPES:
             raise ValueError(
@@ -89,4 +117,4 @@ def load_vocabulary(path: Path | str = DEFAULT_VOCABULARY_PATH) -> Vocabulary:
             introduced_by=entry["introduced_by"],
         )
         flags[flag.name] = flag
-    return Vocabulary(vocabulary_version=int(raw.get("vocabulary_version", 0)), flags=flags)
+    return Vocabulary(vocabulary_version=version, flags=flags)

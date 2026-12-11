@@ -33,7 +33,6 @@ if str(REPO_ROOT / "src") not in sys.path:  # pragma: no cover - 部署环境各
 
 from agent.answer import answer_question, render_answer  # noqa: E402
 from agent.verify import read_input, render_report  # noqa: E402
-from semantic_layer.__main__ import _flag_descriptions  # noqa: E402
 from semantic_layer.resolve import Registry  # noqa: E402
 
 from . import coverage as cov  # noqa: E402
@@ -151,7 +150,7 @@ MAX_VERIFY_BYTES = 8000
 @lru_cache(maxsize=1)
 def _registry():
     """口径注册表。**只读，可丢弃** —— 清掉重新从 `metrics/` 加载得到同一份。"""
-    return Registry.load(REPO_ROOT / "metrics")
+    return Registry.load_for_query(REPO_ROOT / "metrics")
 
 
 def _available_registry():
@@ -184,9 +183,9 @@ def _aliases() -> tuple:
     return tuple(sorted(_registry().by_alias))
 
 
-@lru_cache(maxsize=1)
-def _flags():
-    return _flag_descriptions(REPO_ROOT / "metrics")
+def _flags(registry: Registry | None = None):
+    """只从本次查询的注册表取释义，避免证据页与校验依据来自不同版本。"""
+    return (registry or _registry()).vocabulary.descriptions
 
 
 # 覆盖清单与核查服务应复用同一批只读快照，保留原有清缓存入口。
@@ -350,7 +349,7 @@ def answer_endpoint(payload) -> tuple:
     body = {
         "answer": answer.to_dict(),
         # 逐字是 `render_answer()` 的输出。**不另写一版**（`D-032`）。
-        "page": render_answer(answer, defn, _flags()),
+        "page": render_answer(answer, defn, _flags(registry)),
     }
     # 拒答理由是「数据源里没这一行」时，补一句**覆盖面**的话 ——
     # 「我们没有这家公司」与「这家公司没有这个指标」是两件事（见 `coverage.why_not`）。
@@ -420,7 +419,7 @@ def _verify(payload, progress=None) -> tuple:
     body = {
         "report": report.to_dict(),
         # 逐字是 `render_report()` 的输出。**不另写一版**（`D-032`）。
-        "page": render_report(report, registry, _flags(), evidence_out=evidence),
+        "page": render_report(report, registry, _flags(registry), evidence_out=evidence),
     }
     # 与原文中的声明顺序一一对应。未产生答案的条目保留 null 占位。
     body["evidence"] = evidence
