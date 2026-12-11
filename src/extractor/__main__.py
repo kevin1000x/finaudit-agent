@@ -404,23 +404,38 @@ def _cmd_export(args) -> int:
     `ExportRejected` 全是「清单与抽取器对不上」这一类 —— 那是**配置/回归缺陷**
     （`D-022` 决策二的那一档），不是「系统正确地答不出来」。⇒ 归 `2`，不归 `3`。
     """
-    pairs = (
-        [(args.stock, args.year)]
-        if args.stock is not None and args.year is not None
-        else export_mod.verified_pairs()
-    )
+    if (args.stock is None) != (args.year is None):
+        print("要导出指定年报，须同时给出 --stock 和 --year。", file=sys.stderr)
+        return 2
+    try:
+        pairs = [(args.stock, args.year)] if args.stock is not None else export_mod.verified_pairs()
+    except export_mod.ExportRejected as exc:
+        print(f"拒绝导出：{exc}", file=sys.stderr)
+        return 2
     if not pairs:
         print("`data/verified/` 里一份核对清单都没有 —— 没有可导出的公司。", file=sys.stderr)
         return 2
 
-    written = []
+    if args.pdf and len(pairs) != 1:
+        print("使用 --pdf 时请指定唯一的公司和年度。", file=sys.stderr)
+        return 2
+    ready = []
     for code, year in pairs:
         try:
             payload = export_mod.export_one(code, year, pdf_path=args.pdf)
-        except export_mod.ExportRejected as exc:
+        except (OSError, export_mod.ExportRejected) as exc:
             print(f"拒绝导出 {code}/{year}：{exc}", file=sys.stderr)
             return 2
-        path = export_mod.write_export(payload, out_dir=args.out)
+        ready.append((code, year, payload))
+
+    # 整组清单与抽取都核对成功后才开始发布，避免较晚的业务拒绝已覆盖先前的文件。
+    written = []
+    for code, year, payload in ready:
+        try:
+            path = export_mod.write_export(payload, out_dir=args.out)
+        except (OSError, export_mod.ExportRejected) as exc:
+            print(f"写入失败 {code}/{year}：{exc}", file=sys.stderr)
+            return 2
         written.append((code, year, path, payload))
 
     if args.as_json:
