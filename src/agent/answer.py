@@ -749,6 +749,12 @@ def answer_question(
             dict(base), "not_reached",
         )
 
+    # 只有已定位且来源唯一的真实行才对应这份年报。保留原有 data_source
+    # 与执行哈希的输入格式，另给核验者完整文件指纹，避免只能核对短前缀。
+    if isinstance(source, FixtureSource) and source.is_real:
+        base["source_pdf_sha256"] = source.source_pdf_sha256
+        base["extraction_sha256"] = source.sha256
+
     # ── 闸门：每一棵会被求值的树都过一遍 ──────────────────────────
     # 拒答条件走 `dsl` 树；**公式里的字段引用也包成 `dsl.FieldRef` 一并过闸** ——
     # 否则「授权命名空间」与「字段已声明」这两道就只管条件不管公式，那是个洞。
@@ -1021,7 +1027,10 @@ def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = No
     else:
         L.extend(wrap("· （这一步还没走到数据源）"))
     if answer.entity and answer.period:
-        L.extend(wrap("· 取的是 " + str(answer.entity) + " 的 " + str(answer.period) + " 年那一行"))
+        if (answer.refusal or {}).get("source") in {"answer:数据源", "answer:数据源冲突"}:
+            L.extend(wrap(f"· 查询了 {answer.entity} 的 {answer.period} 年数据，未取得唯一匹配行"))
+        else:
+            L.extend(wrap("· 取的是 " + str(answer.entity) + " 的 " + str(answer.period) + " 年那一行"))
     # 主体是查表查到的时候要说 —— 读者得能核「它认成的是不是我问的那家」。
     # 题面里直接写了六位代码时不印：那一步没有任何可核的东西。
     ent_by = str(answer.evidence.get("entity_resolved_by") or "")
@@ -1146,6 +1155,11 @@ def _execution_pairs(answer: Answer) -> list:
         ("命中的别名", str(ev.get("matched_alias"))),
         ("主体怎么定下来的", str(ev.get("entity_resolved_by"))),
     ]
+    if ev.get("source_pdf_sha256") and ev.get("extraction_sha256"):
+        pairs.extend([
+            ("年报 PDF 完整指纹（SHA-256）", ev["source_pdf_sha256"]),
+            ("抽取结果文件完整指纹（SHA-256）", ev["extraction_sha256"]),
+        ])
     if answer.refused and answer.refusal:
         pairs.append(("拒答理由码", str(answer.refusal.get("code"))))
     if answer.value is not None:
