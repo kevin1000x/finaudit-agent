@@ -53,7 +53,8 @@ class Demo(BaseHTTPRequestHandler):
             return
         if self.path == "/coverage":
             if self._authorized():
-                self._json(*api.coverage_endpoint())
+                status, coverage = api.coverage_endpoint()
+                self._json(status, dict(coverage, max_bytes=api.MAX_VERIFY_BYTES))
             return
         asset = {
             "/": ("demo.html", "text/html"),
@@ -99,7 +100,7 @@ class Demo(BaseHTTPRequestHandler):
             status, body = api._verify(payload, progress)
             if status != 200:
                 return self._json(status, body)
-            emit({"page": body["page"], "model_note": body.get("model_note", "")})
+            emit(body)
         except ConnectionError:
             return  # 浏览器关闭了页面
 

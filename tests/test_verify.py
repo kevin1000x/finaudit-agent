@@ -818,8 +818,9 @@ def test_六位数金额不被当成股票代码(registry, source):
     # 首先：它是一条待核声明，不是一个提问。
     assert rep.read_as is ReadAs.STATEMENT
     assert rep.claims[0].stated.text.startswith("639735")
-    # 其次：下游仍会把它认成代码，而报告要**说清楚**（`D-041` §2 判错了不藏）。
-    assert "是你写的**金额**" in rep.claims[0].reason
+    # 取数也必须定位到题面里的公司，不能把金额当代码。
+    assert rep.claims[0].answer.entity == "600519"
+    assert rep.claims[0].verdict is Verdict.AMBIGUOUS_BASIS
 
 
 def test_模型归一过就一律算口径未声明(registry, source):

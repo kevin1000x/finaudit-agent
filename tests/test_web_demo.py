@@ -91,7 +91,7 @@ def test_assets_do_not_contain_credentials_and_data_requires_token(monkeypatch):
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
         assert headers["Referrer-Policy"] == "no-referrer"
     assert request("/coverage")[0] == 401
-    assert json.loads(request("/coverage", key=key)[2]) == api.coverage_endpoint()[1]
+    assert json.loads(request("/coverage", key=key)[2]) == dict(api.coverage_endpoint()[1], max_bytes=api.MAX_VERIFY_BYTES)
     payload = {"text": QUESTION}
     assert request("/verify/stream", payload, key="wrong")[0] == 401
     assert request("/verify/stream", payload, key=key)[0] == 200
@@ -132,3 +132,27 @@ def test_demo_refuses_unusable_header_tokens(monkeypatch):
             demo.check_browser_token()
     monkeypatch.setenv(api.TOKEN_ENV, "valid-key")
     assert demo.check_browser_token() is None
+
+
+def test_stream_matches_claims_to_exact_evidence_including_missing_entries():
+    payload = {"text": "贵州茅台 2023 年毛利率 91.96%，表现出色，流动比率 4.62"}
+    final = json.loads(request("/verify/stream", payload)[2].splitlines()[-1])
+    expected = api.verify_endpoint(payload)[1]
+    assert final["report"] == expected["report"]
+    assert "evidence" not in expected
+    assert len(final["evidence"]) == 3
+    assert final["evidence"][1] is None
+    for n in (0, 2):
+        snippet = final["evidence"][n]
+        assert snippet and snippet in expected["page"]
+        assert final["report"]["claims"][n]["answer"]["evidence"]["execution_hash"] in snippet
+
+
+def test_stream_question_and_coverage_limit():
+    coverage = json.loads(request("/coverage")[2])
+    assert coverage["max_bytes"] == api.MAX_VERIFY_BYTES
+    assert "max_bytes" not in api.coverage_endpoint()[1]
+    payload = {"text": QUESTION}
+    final = json.loads(request("/verify/stream", payload)[2].splitlines()[-1])
+    assert final["report"]["answer"]["metric_id"] == "gross_profit_margin"
+    assert final["evidence"] == []

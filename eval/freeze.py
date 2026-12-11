@@ -98,7 +98,7 @@ def _pregate_verify_case(path, case: dict) -> list:
 
     # 🔴 期望里的每条声明**必须真的出自题面**。
     #    出不来的期望是永远不可能命中的期望 —— 那种题不是难，是坏。
-    正文 = " ".join(str(case.get("conclusion") or "").split())
+    正文 = str(case.get("conclusion") or "")
     # 🔴 **用真的切分器切**，不是子串包含。
     #    独立复核（2026-09-11）指出：原来写的是 `text not in 正文`，于是
     #    `text: 毛利率` 这种**切不出来**的期望能过门禁 —— 而 FREEZE.md 把这一条

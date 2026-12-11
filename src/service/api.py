@@ -395,21 +395,24 @@ def _verify(payload, progress=None) -> tuple:
     asker = model.Asker(provider, _aliases()) if provider is not None else None
 
     report = read_input(
-        " ".join(text.split()), _registry(), source=_pick_source(), ask_model=asker
+        text, _registry(), source=_pick_source(), ask_model=asker
     )
     if progress:
         progress(f"已按{report.read_as.value}处理，正在生成证据页。")
+    evidence = [] if progress else None
     body = {
         "report": report.to_dict(),
         # 逐字是 `render_report()` 的输出。**不另写一版**（`D-032`）。
-        "page": render_report(report, _registry(), _flags()),
+        "page": render_report(report, _registry(), _flags(), evidence_out=evidence),
     }
+    if evidence is not None:
+        body["evidence"] = evidence
     # 与 `/answer` 同一条理由：「配了模型没接通」与「本来就没配模型」
     # 会给出一模一样的结果，而那两件事对复核者不是一回事。
     if asker is not None and asker.error:
         body["model_note"] = (
-            "配了指标归一模型，但这次没问上（" + str(asker.error) + "）。"
-            "上面的判定只用了别名表 —— 模型接通时，同一个说法可能能被认出来。"
+            "部分或全部指标归一请求未成功（" + str(asker.error) + "）。"
+            "各条实际采用的识别方式见对应证据页。"
         )
     return 200, body
 
