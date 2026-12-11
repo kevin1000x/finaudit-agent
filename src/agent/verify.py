@@ -41,7 +41,7 @@ from enum import Enum
 from semantic_layer.explain import wrap
 
 from .answer import Answer, answer_question, refusal_reason, render_answer
-from .quantities import AMOUNT, SCALE, SPLIT_CURRENCY, UNIT_END, UNIT_PATTERN
+from .quantities import AMOUNT, HEADING_UNIT, SCALE, SPLIT_CURRENCY, UNIT_PATTERN
 from .intent import (
     _AMBIGUOUS_PREFIX,
     _AMBIGUOUS_SUFFIX,
@@ -300,7 +300,8 @@ def numbers_in(text: str) -> list:
 
 
 def _as_stated(m):
-    raw, unit = m.group(1), m.group(2)
+    raw = m.group(1)
+    unit = "".join(m.group(2).split()) if m.group(2) else None
     try:
         base = Decimal(raw.translate(_NUMERIC_TRANSLATION))
     except InvalidOperation:  # pragma: no cover - 正则已经保证它是个数
@@ -350,8 +351,8 @@ def _says_change(seg: str, alias) -> str | None:
 
 # PDF 换行可能恰好落在数与单位、范围或比较限定词之间。
 _CONTINUATION = re.compile(
-    r"(?<=\d)\n(?=" + UNIT_PATTERN + UNIT_END + r")"
-    r"|(?<=[\d%％‰元万亿天倍次])\n(?=以[上下内外]|[~～至到]\s*[-−－负+\d.])"
+    r"(?<=\d)\n(?=" + HEADING_UNIT + r")"
+    r"|(?<=[\d%％‰元万亿天倍次币])\n(?=以[上下内外]|[~～至到]\s*[-−－负+\d.])"
     r"|(?<=[~～至到])\n(?=[-−－负+\d.])",
     re.IGNORECASE,
 )
@@ -369,7 +370,7 @@ def split_segments(text: str) -> list:
     `NOT_CHECKABLE` 兜住 —— 多出一条「不是可核声明」是**正当输出**，
     不是缺陷。
     """
-    text = SPLIT_CURRENCY.sub(r"\1", _normalize_lines(text))
+    text = SPLIT_CURRENCY.sub(r"\1 ", _normalize_lines(text))
     text = _CONTINUATION.sub(" ", text)
     return [s.strip() for s in _SPLIT.split(text) if s.strip()]
 

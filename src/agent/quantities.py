@@ -24,12 +24,25 @@ _OTHER = ["股", "万股", "亿股", "基点", "bps", "bp", "元/股", "吨", "�
 _UNITS = sorted(_VALID_UNITS + _FOREIGN + _OTHER, key=len, reverse=True)
 # 「600309 万华化学」与「600519 股票」中的数字仍为代码。
 UNIT_END = r"(?=[^一-鿿]|以[上下内外]|左右|上下|附近|不等|之间|整|$)"
-UNIT_PATTERN = "(?:" + "|".join(
-    re.escape(unit) + (UNIT_END if unit in {"亿", "万", "股", "天", "人", "元"} else "")
-    for unit in _UNITS
-) + ")"
-# 跨行或分隔的复合币种单位仍属于前一个数，不可拆成两条声明。
+
+# 只有六位代码后和新行开头的单字才可能是公司名首字。行内数值后的
+# 「元」「万」等即使后面接着一句中文也要保留。完整币种优先于前缀。
+def _pattern(*, heading: bool) -> str:
+    alternatives = []
+    for unit in _UNITS:
+        token = re.escape(unit)
+        if unit[0] in "万亿" and unit[1:] in (*_CURRENCIES, "人民币", "元"):
+            token = unit[0] + r"\s*" + token[1:]
+        if heading and unit in {"亿", "万", "股", "天", "人", "元", "次", "倍"}:
+            token += UNIT_END
+        alternatives.append(token)
+    return "(?:" + "|".join(alternatives) + ")"
+
+
+UNIT_PATTERN = _pattern(heading=False)
+HEADING_UNIT = _pattern(heading=True)
+# 避免把公司新行吸进上一条数字。此处只连接已经开始的币种后半段。
 SPLIT_CURRENCY = re.compile(
-    r"(?<=\d)(万|亿)\s+(?=(?:" + "|".join([*_CURRENCIES, "元", "人民币"]) + ")" + UNIT_END + ")",
+    r"(\d *[万亿])\n(?=(?:" + "|".join([*_CURRENCIES, "人民币"]) + r"|元" + UNIT_END + "))",
     re.IGNORECASE,
 )

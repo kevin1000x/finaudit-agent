@@ -213,3 +213,16 @@ def test_machine_readable_reason_agrees_with_report_on_field_gaps():
     detail = body["report"]["answer"]["refusal"]["detail"]
     assert "未核验" in detail
     assert "公司未披露" not in detail
+
+
+@pytest.mark.parametrize("fragment, expected", [
+    ("流动比率4.62\n%不变", "INCONSISTENT"),
+    ("营运资金1764.75\n亿元的规模", "CONSISTENT"),
+    ("流动比率4.62元不变", "NOT_COVERED"),
+    ("营运资金1764.75 亿 美元", "NOT_COVERED"),
+    ("营运资金1764.75 亿\n美元", "NOT_COVERED"),
+    ("营运资金1764.75 亿元人民币\n以上", "NOT_COVERED"),
+])
+def test_unit_boundaries_depend_on_context(fragment, expected):
+    claim, = claims(fragment)
+    assert claim["verdict"] == expected

@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 
 from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
-from .quantities import UNIT_PATTERN
+from .quantities import HEADING_UNIT
 
 __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
 
@@ -48,7 +48,7 @@ _PERIOD = re.compile(
 )
 
 # 在问答和声明的数字遮罩中共用。保留匹配的原始位置，避免挖掉数字后偏移。
-_QUANTITY = re.compile(r"\s*" + UNIT_PATTERN, re.IGNORECASE)
+_QUANTITY = re.compile(r"\s*" + HEADING_UNIT, re.IGNORECASE)
 _SUB_ANNUAL = re.compile(
     r"(?:[前第]\s*)?[一二三四1-4]\s*季[度报]?|季度|季报|[上下]?半年|中期(?!间费用)|中报"
     r"|(?:前\s*)?[0-9一二三四五六七八九十]{1,2}\s*个?月|月度|月报|月末|月初"
