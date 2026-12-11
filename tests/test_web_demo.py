@@ -220,3 +220,35 @@ def test_catalog_does_not_expose_mutable_registry_state():
     second = api.coverage_endpoint()[1]["metrics"]
     assert "fake-alias" not in second[0]["aliases"]
     assert second[0]["name"] != "fake-name"
+
+
+@pytest.mark.parametrize("error", [ValueError("别名冲突"), OSError("读取错误")])
+def test_unavailable_optional_catalog_preserves_the_coverage_boundary(monkeypatch, error):
+    def broken():
+        raise error
+
+    monkeypatch.setattr(api, "_registry", broken)
+    original = api.cov.summary()
+    status, data = api.coverage_endpoint()
+    assert status == 200 and data["rows"] == original["rows"] and data["counts"] == original["counts"]
+    assert original["notice"] in data["notice"] and "暂不可用" in data["notice"]
+    assert data["metrics"] == []
+    assert json.loads(request("/metrics")[2]) == []
+    assert str(error) not in data["notice"]
+
+
+def test_unavailable_registry_does_not_start_a_model_or_partial_stream(monkeypatch):
+    def broken():
+        raise ValueError("内部文件路径")
+
+    monkeypatch.setattr(api, "_registry", broken)
+    monkeypatch.setattr(api, "_provider", lambda: pytest.fail("服务不可用时不调用模型"))
+    assert api.answer_endpoint({})[0] == api.verify_endpoint({})[0] == 400
+    status, headers, raw = request("/verify/stream", {"text": QUESTION})
+    assert headers.get_content_type() == "application/json"
+    for code, result in (
+        (status, json.loads(raw)), api.answer_endpoint({"question": QUESTION}),
+        api.verify_endpoint({"text": QUESTION}),
+    ):
+        assert code == 503 and "暂不可用" in result["detail"]
+        assert "内部文件路径" not in result["detail"] and "page" not in result

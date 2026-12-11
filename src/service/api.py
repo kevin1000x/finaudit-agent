@@ -5,7 +5,7 @@ HTTP 那一层由部署方给 —— 理由见包的 docstring。
 
 ## 三条硬约束，逐条有测试守着
 
-1. **任何输入都不返回 5xx。** 这是 `D-022` 那条纪律延到 HTTP 边界：
+1. **任何输入都不返回 5xx。** 部署文件损坏导致注册表不可用时单独报服务故障。 这是 `D-022` 那条纪律延到 HTTP 边界：
    「每一步的失败都落成拒答，不抛异常」。一个 500 对用户来说是「它坏了」，
    而这个系统的正确行为是**说清为什么给不出答案**。
 2. **响应里的 `page` 逐字是 `render_answer()` 的输出。** 不另写一版渲染 ——
@@ -152,6 +152,20 @@ MAX_VERIFY_BYTES = 8000
 def _registry():
     """口径注册表。**只读，可丢弃** —— 清掉重新从 `metrics/` 加载得到同一份。"""
     return Registry.load(REPO_ROOT / "metrics")
+
+
+def _available_registry():
+    """服务自身的配置故障与用户输入分开处理，不能把坏注册表当成未定义的指标。"""
+    from yaml import YAMLError
+
+    try:
+        registry = _registry()
+    except (OSError, ValueError, YAMLError):
+        return None
+    return registry if registry.definitions else None
+
+
+_REGISTRY_DOWN = "指标定义暂不可用，请稍后重试。"
 
 
 @lru_cache(maxsize=1)
@@ -318,6 +332,10 @@ def answer_endpoint(payload) -> tuple:
     if len(question.encode("utf-8", "surrogatepass")) > MAX_QUESTION_BYTES:
         return 400, {"detail": "question 太长（上限 " + str(MAX_QUESTION_BYTES) + " 字节）"}
 
+    registry = _available_registry()
+    if registry is None:
+        return 503, {"detail": _REGISTRY_DOWN}
+
     # `N-64`：模型接在这里，而不是接在 `agent/` 里。
     # `agent/intent.py` 只收一个 `(question) -> str` 的可调用对象，
     # **它不知道对面是什么**，也不 import 任何客户端 —— 这条边界是架构本身，
@@ -326,9 +344,9 @@ def answer_endpoint(payload) -> tuple:
     asker = model.Asker(provider, _aliases()) if provider is not None else None
 
     answer = answer_question(
-        " ".join(question.split()), _registry(), source=_pick_source(), ask_model=asker
+        " ".join(question.split()), registry, source=_pick_source(), ask_model=asker
     )
-    defn = _registry().definitions.get(answer.metric_id) if answer.metric_id else None
+    defn = registry.definitions.get(answer.metric_id) if answer.metric_id else None
     body = {
         "answer": answer.to_dict(),
         # 逐字是 `render_answer()` 的输出。**不另写一版**（`D-032`）。
@@ -384,6 +402,9 @@ def _verify(payload, progress=None) -> tuple:
     if len(text.encode("utf-8", "surrogatepass")) > MAX_VERIFY_BYTES:
         return 400, {"detail": "text 太长（上限 " + str(MAX_VERIFY_BYTES) + " 字节）"}
 
+    registry = _available_registry()
+    if registry is None:
+        return 503, {"detail": _REGISTRY_DOWN}
     if progress:
         progress("输入已校验，正在核对口径与数据。")
 
@@ -391,7 +412,7 @@ def _verify(payload, progress=None) -> tuple:
     asker = model.Asker(provider, _aliases()) if provider is not None else None
 
     report = read_input(
-        text, _registry(), source=_pick_source(), ask_model=asker
+        text, registry, source=_pick_source(), ask_model=asker
     )
     if progress:
         progress(f"已按{report.read_as.value}处理，正在生成证据页。")
@@ -399,7 +420,7 @@ def _verify(payload, progress=None) -> tuple:
     body = {
         "report": report.to_dict(),
         # 逐字是 `render_report()` 的输出。**不另写一版**（`D-032`）。
-        "page": render_report(report, _registry(), _flags(), evidence_out=evidence),
+        "page": render_report(report, registry, _flags(), evidence_out=evidence),
     }
     # 与原文中的声明顺序一一对应。未产生答案的条目保留 null 占位。
     body["evidence"] = evidence
@@ -415,16 +436,22 @@ def _verify(payload, progress=None) -> tuple:
 
 def _metric_catalog() -> list[dict]:
     """列的是已登记口径。是否有足够的已核字段，仍需提交后经取数与执行闸门判断。"""
+    registry = _available_registry()
+    if registry is None:
+        return []
     return [
         {"id": key, "name": metric.display_name, "version": metric.version,
          "aliases": list(metric.aliases)}
-        for key, metric in sorted(_registry().definitions.items())
+        for key, metric in sorted(registry.definitions.items())
     ]
 
 
 def coverage_endpoint() -> tuple:
     """`GET /coverage`。**先让人看清能问什么，再让他问。**"""
-    return 200, dict(cov.summary(), metrics=_metric_catalog())
+    body = dict(cov.summary(), metrics=_metric_catalog())
+    if not body["metrics"]:
+        body["notice"] += _REGISTRY_DOWN
+    return 200, body
 
 
 # --------------------------------------------------------------------------

@@ -108,7 +108,7 @@ async function coverage(event) {
       }
     }
     catalog = data.metrics;
-    $("catalog").disabled = !$("company").options.length;
+    $("catalog").disabled = !$("company").options.length || catalog?.length === 0;
     $("notice").textContent = data.notice;
     $("auth").hidden = true;
     $("coverage").hidden = $("query").hidden = $("examples").hidden = false;
