@@ -746,6 +746,9 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         相对 = period_marker(seg)
         范围 = separate_scope(seg)
         分母 = heading_basis(seg, registry) if stated is None else None
+        if 分母 and 分母 != "分母" and "".join(seg.split()) in (分母, f"（{分母}）", f"({分母})"):
+            # 纯限定短语不构成新主体。有任何额外文字时保留主体边界检查。
+            生主体 = None
 
         if 范围:
             下一主体 = _Blocked(

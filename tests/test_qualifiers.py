@@ -177,3 +177,13 @@ def test_partial_restatement_cannot_override_a_separate_entity_scope():
     )["claims"]
     assert first["verdict"] == second["verdict"] == "NOT_COVERED"
     assert reset["verdict"] == "CONSISTENT"
+
+
+@pytest.mark.parametrize("clause", ["分母为营业收入", "以营业收入为分母", "（分母为营业收入）"])
+def test_qualified_heading_with_only_a_field_preserves_the_known_subject(clause):
+    known = verify(f"贵州茅台2023年，{clause}，毛利率91.96%")["claims"][-1]
+    assert known["verdict"] == "CONSISTENT"
+    assert known["answer"]["entity"] == "600519"
+    unknown = verify(f"贵州茅台2023年，宁德时代{clause}，毛利率91.96%")["claims"][-1]
+    assert unknown["verdict"] == "NOT_COVERED"
+    assert "600519" not in unknown["asked"]
