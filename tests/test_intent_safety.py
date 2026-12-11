@@ -75,6 +75,7 @@ def test_short_name_is_only_absorbed_inside_the_longer_mention(registry):
 @pytest.mark.parametrize("period", [
     "12023 年", "2023 年前三季度", "2023 年上半年", "2023年Q1", "2023年1Q",
     "2023年２ｈ", "2023年01/01-06/30", "2023年09-30", "2023年1.1至6.30",
+    "2023年截至09.30日", "2023年截止 9.30", "2023年09.30日", "2023年09.30止", "2023年截至9.30", "2023年09.30",
 ])
 def test_a_subannual_or_embedded_date_is_not_an_annual_period(registry, period):
     got = parse_intent(f"600519 {period}毛利率是多少", registry)

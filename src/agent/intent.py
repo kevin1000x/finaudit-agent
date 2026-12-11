@@ -59,8 +59,10 @@ _SUB_ANNUAL = re.compile(
     r"|(?<![a-z])(?:Q\s*[1-4]|H\s*[12])(?!\d)"
     r"|(?<![a-z\d])(?:[1-4]\s*Q|[12]\s*H)(?![a-z])"
     rf"|(?<!\d){_NUMERIC_DATE}"
-    # 1.23 也可能是金额或比率。点分日期要有四位年份或成对的起止日期。
-    rf"|(?<!\d)(?:\d{{4}}\.{_DOTTED_DATE}|{_DOTTED_DATE}\s*[-~～—–至到]\s*{_DOTTED_DATE})",
+    # 1.23 也可能是金额或比率。点分日期需要年份、区间或明确的日历提示。
+    rf"|(?<!\d)(?:\d{{4}}\.{_DOTTED_DATE}|{_DOTTED_DATE}\s*[-~～—–至到]\s*{_DOTTED_DATE})"
+    rf"|(?:截至|截止至?)\s*{_DOTTED_DATE}|(?<!\d){_DOTTED_DATE}(?=\s*[日止])"
+    rf"|年\s*(?=0){_DOTTED_DATE}(?!\s*{HEADING_UNIT})",
     re.IGNORECASE,
 )
 _WIDTH = str.maketrans("０１２３４５６７８９ＱｑＨｈ／－．", "0123456789QqHh/-.")
