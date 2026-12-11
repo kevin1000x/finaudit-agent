@@ -7,6 +7,7 @@ const verdicts = {
 };
 let maxBytes;
 let pending;
+let copySequence = 0;
 
 function node(tag, text, className = "") {
   const el = document.createElement(tag);
@@ -22,12 +23,12 @@ function statusLine(message, error = false) {
 
 function clearResult() {
   pending?.abort();
+  copySequence++;
   $("link").hidden = $("result").hidden = true;
   $("url").value = "";
   for (const id of ["page", "filters", "claims", "action", "evidence", "reason", "claim", "inherited", "model"]) {
     $(id).replaceChildren();
   }
-  $("examples").hidden = $("query").hidden;
   statusLine("");
   updateCount();
 }
@@ -89,6 +90,7 @@ async function coverage(event) {
   try {
     const data = await (await request("/coverage")).json();
     $("real").replaceChildren();
+    $("company").replaceChildren();
     $("synthetic").replaceChildren();
     for (const row of data.rows) {
       const year = row.fiscal_year + " 年";
@@ -98,10 +100,13 @@ async function coverage(event) {
         name.append(node("small", row.stock_code));
         line.append(name, node("span", year, "year"));
         $("real").append(line);
+        const label = [row.short_name, row.stock_code, year].join(" · ");
+        $("company").add(new Option(label, row.short_name + " " + year));
       } else {
         $("synthetic").append(node("span", "合成 " + row.stock_code + " · " + year));
       }
     }
+    $("catalog").disabled = !$("company").options.length;
     $("notice").textContent = data.notice;
     $("auth").hidden = true;
     $("coverage").hidden = $("query").hidden = $("examples").hidden = false;
@@ -116,6 +121,44 @@ async function coverage(event) {
     button.disabled = false;
   }
 }
+
+// 目录仅供选择问法。绝不在打开、搜索或关闭对话框时提交用户输入。
+function renderMetrics(entries) {
+  const list = $("metrics");
+  const term = $("find").value.trim().toLowerCase();
+  list.replaceChildren();
+  for (const {name, id, aliases, version} of entries) {
+    if (![name, id, ...aliases].some(s => s.toLowerCase().includes(term))) continue;
+    const button = node("button", "");
+    button.append(node("strong", name), node("small", "v" + version));
+    const other = aliases.filter(alias => alias !== name);
+    if (other.length) button.append(node("span", other.join(" · ")));
+    button.onclick = () => {
+      $("picker").close();
+      $("text").value = $("company").value + name + "是多少？";
+      clearResult();
+      $("text").focus();
+    };
+    list.append(button);
+  }
+  if (!list.childElementCount) list.textContent = "没有匹配的指标，请更换关键词。";
+  list.scrollTop = 0;
+}
+
+$("catalog").onclick = async () => {
+  $("catalog").disabled = true;
+  try {
+    const entries = await (await request("/metrics")).json();
+    $("find").value = "";
+    $("find").oninput = () => renderMetrics(entries);
+    renderMetrics(entries);
+    $("picker").showModal();
+  } catch (error) {
+    failure(error);
+  } finally {
+    $("catalog").disabled = false;
+  }
+};
 
 function badge(kind) {
   const label = node("span", verdicts[kind], "badge");
@@ -187,7 +230,6 @@ function showResult(item) {
   $("model").hidden = !item.model_note;
   $("model").textContent = item.model_note || "";
   $("result").hidden = false;
-  $("examples").hidden = true;
   const multi = item.report?.claims?.length && Array.isArray(item.evidence);
   $("result-title").textContent = "核查结果";
   if (item.report) $("result-title").append(node("small",
@@ -233,10 +275,13 @@ $("query").onsubmit = async event => {
 };
 
 async function copy(el) {
+  const operation = ++copySequence;
   try {
     await navigator.clipboard.writeText(el.value ?? el.textContent);
+    if (operation !== copySequence) return;
     $("action").textContent = el === $("url") ? "已复制复算链接。" : "已复制完整报告。";
   } catch {
+    if (operation !== copySequence) return;
     if (el === $("url")) el.select();
     else {
       $("full").open = true;
@@ -249,6 +294,7 @@ async function copy(el) {
 $("copy").onclick = () => copy($("page"));
 $("copyLink").onclick = () => copy($("url"));
 $("share").onclick = () => {
+  copySequence++;
   const url = new URL("/", location.origin);
   url.hash = new URLSearchParams({text: $("text").value});
   $("url").value = url.href;

@@ -168,3 +168,20 @@ def test_wrapped_units_and_independent_lines_are_kept_in_sync():
     first, second = result["report"]["claims"]
     assert (first["verdict"], second["verdict"]) == ("INCONSISTENT", "CONSISTENT")
     assert len(result["evidence"]) == 2
+
+
+def test_local_catalog_lists_registry_names_without_contacting_models(monkeypatch):
+    monkeypatch.setattr(api, "_provider", lambda: pytest.fail("只读指标目录不调用模型"))
+    monkeypatch.setenv(api.TOKEN_ENV, "local")
+    assert request("/metrics")[0] == 401
+    assert request("/metrics", key="local", host="other.example")[0] == 403
+    code, _, raw = request("/metrics", key="local")
+    assert code == 200
+    catalog = json.loads(raw)
+    definitions = api._registry().definitions
+    assert len(catalog) == len(definitions) > 0
+    for entry in catalog:
+        metric = definitions[entry["id"]]
+        assert entry["name"] == metric.display_name
+        assert entry["version"] == metric.version
+        assert entry["aliases"] == list(metric.aliases)

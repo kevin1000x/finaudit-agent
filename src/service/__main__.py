@@ -56,6 +56,15 @@ class Demo(BaseHTTPRequestHandler):
                 status, coverage = api.coverage_endpoint()
                 self._json(status, dict(coverage, max_bytes=api.MAX_VERIFY_BYTES))
             return
+        if self.path == "/metrics":
+            if self._authorized():
+                # 仅公开注册表中的名称与版本。能否计算仍由用户提交后的取数闸门决定。
+                self._json(200, [
+                    {"id": key, "name": metric.display_name, "version": metric.version,
+                     "aliases": list(metric.aliases)}
+                    for key, metric in sorted(api._registry().definitions.items())
+                ])
+            return
         asset = {
             "/": ("demo.html", "text/html"),
             "/demo.css": ("demo.css", "text/css"),

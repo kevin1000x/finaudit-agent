@@ -50,7 +50,10 @@
     <form id="query" class="panel" autocomplete="off" hidden>
       <div class="row">
         <label for="text"><svg aria-hidden="true"><use href="#doc"/></svg>待核查内容</label>
-        <button id="clear" class="plain" type="button"><svg aria-hidden="true"><use href="#erase"/></svg>清空</button>
+        <div class="group">
+          <button id="catalog" class="plain" type="button" aria-haspopup="dialog">按指标提问</button>
+          <button id="clear" class="plain" type="button"><svg aria-hidden="true"><use href="#erase"/></svg>清空</button>
+        </div>
       </div>
       <div class="editor">
         <textarea id="text" required rows="4" aria-describedby="count privacy"
@@ -67,23 +70,6 @@
     <button id="retry" hidden>重新连接</button>
   </div>
   <noscript>请启用 JavaScript 以运行本机核查页。</noscript>
-  <section id="examples" hidden>
-    <h2>试试这些示例</h2>
-    <div class="tiles">
-      <button id="example">
-        <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 8h16l-4-4M20 16H4l4 4"/></svg>填入对照示例</strong>
-        <span>贵州茅台 2023 年净利率 50.6%，贵州茅台 2023 年归母净利率 50.6%。</span>
-      </button>
-      <button id="multiple">
-        <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 6 2 2 3-4m-5 9 2 2 3-4m-5 9 2 2 3-4M12 6h9m-9 7h9m-9 7h9"/></svg>核查多条声明</strong>
-        <span>贵州茅台 2023 年毛利率 91.96%，净利率 50.6%，流动比率 4.0，宁德时代 2023 年毛利率 22.9%，盈利能力持续增强。</span>
-      </button>
-      <button id="question">
-        <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4V6a2 2 0 0 1 1-2ZM8 9h9m-9 4h5"/></svg>查询单项指标</strong>
-        <span>贵州茅台 2023 年毛利率是多少？</span>
-      </button>
-    </div>
-  </section>
   <article hidden id="result" tabindex="-1" aria-labelledby="result-title">
     <div class="row heading">
       <h2 id="result-title">核查结果</h2>
@@ -121,7 +107,36 @@
     </details>
     <button id="edit" class="plain">返回输入区</button>
   </article>
+  <section id="examples" hidden>
+    <h2>试试这些示例</h2>
+    <div class="tiles">
+      <button id="example">
+        <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 8h16l-4-4M20 16H4l4 4"/></svg>填入对照示例</strong>
+        <span>贵州茅台 2023 年净利率 50.6%，贵州茅台 2023 年归母净利率 50.6%。</span>
+      </button>
+      <button id="multiple">
+        <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 6 2 2 3-4m-5 9 2 2 3-4m-5 9 2 2 3-4M12 6h9m-9 7h9m-9 7h9"/></svg>核查多条声明</strong>
+        <span>贵州茅台 2023 年毛利率 91.96%，净利率 50.6%，流动比率 4.0，宁德时代 2023 年毛利率 22.9%，盈利能力持续增强。</span>
+      </button>
+      <button id="question">
+        <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4V6a2 2 0 0 1 1-2ZM8 9h9m-9 4h5"/></svg>查询单项指标</strong>
+        <span>贵州茅台 2023 年毛利率是多少？</span>
+      </button>
+    </div>
+  </section>
 </main>
+<dialog id="picker" class="panel" aria-labelledby="picker-title">
+  <form method="dialog" class="row">
+    <h2 id="picker-title">按指标提问</h2>
+    <button class="plain">关闭</button>
+  </form>
+  <label for="company">年报</label>
+  <select id="company"></select>
+  <label for="find">指标名称或别名</label>
+  <input id="find" type="text" inputmode="search" autocomplete="off" placeholder="例如毛利率、ROE" autofocus>
+  <p id="hint">选择指标会替换输入框中的原文，提交后才会核查。未核验的年报字段无法用于计算。</p>
+  <div id="metrics" aria-describedby="hint"></div>
+</dialog>
 <dialog id="guide" aria-labelledby="guide-title">
   <h2 id="guide-title">核查说明</h2>
   <p>尽量写清公司简称或六位代码、年份和指标。数字声明会逐条判定，提问则直接展示带证据的答案。</p>

@@ -67,6 +67,7 @@ def check(browser, url, key):
     page.click('[data-filter="ALL"]')
     page.locator("#claims button").first.press("Enter")
     assert "年报第 63 页" in page.locator("#evidence").text_content()
+    assert "91.955%" in page.inner_text("#reason") and "91.965%" in page.inner_text("#reason")
     page.click("#copy")
     page.wait_for_function("async () => (await navigator.clipboard.readText()) === document.querySelector('#page').textContent")
     page.click("#share")
@@ -109,6 +110,49 @@ def check(browser, url, key):
     page.wait_for_selector("#result")
     assert "合成" in page.inner_text("#verdict")
     assert "合成" in page.inner_text("#claims")
+    # 剪贴板权限对话框可能晚于下一次核查结束。
+    for method in ("resolve", "reject"):
+        page.evaluate("""() => {
+          navigator.clipboard.writeText = () => new Promise((resolve, reject) => {
+            window.finishCopy = {resolve, reject};
+          });
+        }""")
+        page.click("#copy")
+        page.fill("#text", "贵州茅台 2023 年毛利率 91.96%")
+        page.click("#submit")
+        page.wait_for_selector("#result")
+        page.evaluate("method => window.finishCopy[method]()", method)
+        assert not page.inner_text("#action")
+        assert not page.locator("#full").evaluate("el => el.open")
+    page.evaluate("delete navigator.clipboard.writeText")
+    assert page.locator("#example").is_visible()
+    page.click("#example")
+    assert page.locator("#result").is_hidden()
+    assert "净利率" in page.input_value("#text")
+    assert page.locator("#picker").is_hidden()
+    before = len(posts)
+    page.click("#catalog")
+    page.wait_for_selector("#metrics button")
+    assert page.locator("#metrics button").count() == 20
+    page.fill("#find", "roo-not-found")
+    assert page.locator("#metrics button").count() == 0
+    assert "没有" in page.inner_text("#metrics")
+    page.fill("#find", "roe")
+    assert "加权平均净资产收益率" in page.inner_text("#metrics")
+    page.keyboard.press("Escape")
+    assert "净利率" in page.input_value("#text")
+    assert page.locator("#picker").is_hidden()
+    page.click("#catalog")
+    page.select_option("#company", label="贵州茅台 · 600519 · 2023 年")
+    page.fill("#find", "毛利率")
+    capture(page, "catalog-phone")
+    page.locator("#metrics button").first.click()
+    assert "贵州茅台 2023 年毛利率是多少" in page.input_value("#text")
+    assert len(posts) == before and page.locator("#result").is_hidden()
+    page.click("#submit")
+    page.wait_for_selector("#result")
+    assert "0.919649" in page.inner_text("#page")
+    page.fill("#text", sample)
     page.route("**/verify/stream", lambda route: route.fulfill(
         content_type="application/x-ndjson", body='{"progress":"checking"}\n'
     ))

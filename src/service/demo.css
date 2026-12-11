@@ -13,9 +13,9 @@
 * { box-sizing: border-box; }
 [hidden], .symbols, p:empty { display: none !important; }
 body, h1, h2, h3, h4, p, pre { margin: 0; }
-button, textarea, input { color: inherit; font: inherit; }
+button, textarea, select, input { color: inherit; font: inherit; }
 button, summary { cursor: pointer; }
-button, input, .editor { border: 1px solid var(--line); border-radius: 8px; background: white; }
+button, input, select, .editor { border: 1px solid var(--line); border-radius: 8px; background: white; }
 button, h2, label, .group, .row, .brand, #examples strong {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
 }
@@ -118,6 +118,15 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .92rem/1.7 ui-monosp
 #page { border-top: 1px solid var(--line); padding-block: 16px; }
 #edit { margin-top: 8px; }
 dialog { width: min(92%, 460px); color: inherit; }
+#catalog { color: var(--teal); }
+#picker { width: min(94%, 540px); max-height: 94dvh; }
+#picker label { margin: 10px 0 4px; font-size: .9rem; }
+#picker select { width: 100%; padding: 9px; }
+#picker p { font-size: .85rem; margin-block: 10px; }
+#metrics { display: grid; gap: 8px; max-height: 44dvh; overflow: auto; padding: 4px; }
+#metrics button { justify-content: space-between; text-align: left; }
+#metrics small { color: var(--teal); font-weight: 500; }
+#metrics span { flex-basis: 100%; font-size: .82rem; color: var(--muted); font-weight: 400; }
 dialog::backdrop { background: #10292a60; }
 dialog p { margin: 1rem 0; color: var(--muted); }
 
@@ -144,6 +153,8 @@ dialog p { margin: 1rem 0; color: var(--muted); }
   .workspace { gap: 12px; }
   .panel:not(.split), #detail { padding: 14px; }
   #query { padding-top: 8px; }
+  #query .row:not(.footer), #query .group { gap: 4px; }
+  #query .plain { font-size: .83rem; padding-inline: 3px; }
   .footer { flex-direction: column; align-items: stretch; }
   #privacy { flex: auto; }
   .editor { margin-block: 4px 10px; }
