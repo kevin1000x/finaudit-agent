@@ -2,6 +2,7 @@
 
 import io
 import json
+import socket
 import urllib.request
 
 import pytest
@@ -24,7 +25,7 @@ def _choice(text="毛利率", **extra):
 @pytest.fixture(autouse=True)
 def local_only(monkeypatch):
     monkeypatch.setattr(api, "_provider", lambda: PROVIDER)
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: pytest.fail("意外访问网络"))
+    monkeypatch.setattr(socket, "create_connection", lambda *_a, **_k: pytest.fail("意外访问网络"))
 
 
 @pytest.mark.parametrize("choices", [
@@ -41,7 +42,7 @@ def local_only(monkeypatch):
     [_choice("   ")],
 ])
 def test_incomplete_or_malformed_choice_cannot_select_an_alias(monkeypatch, choices):
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: _reply(*choices))
+    monkeypatch.setattr(model, "_open", lambda *_a, **_k: _reply(*choices))
     status, body = api.answer_endpoint({"question": QUESTION})
     assert status == 200 and body["answer"]["refused"]
     assert body["answer"]["refusal"]["code"] == "METRIC_NOT_DEFINED"
@@ -50,7 +51,7 @@ def test_incomplete_or_malformed_choice_cannot_select_an_alias(monkeypatch, choi
 
 @pytest.mark.parametrize("extra", [{}, {"finish_reason": "stop"}])
 def test_valid_choice_with_optional_finish_reason(monkeypatch, extra):
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: _reply(_choice(**extra)))
+    monkeypatch.setattr(model, "_open", lambda *_a, **_k: _reply(_choice(**extra)))
     status, body = api.answer_endpoint({"question": QUESTION})
     assert status == 200 and not body["answer"]["refused"]
     assert body["answer"]["evidence"]["metric_resolved_by"] == "model"
@@ -76,7 +77,7 @@ def test_provider_secret_not_in_repr_or_redirect(monkeypatch):
         requests.append(req)
         return _reply(_choice("NONE"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(model, "_open", fake_open)
     asker = model.Asker(PROVIDER, ["毛利率"])
     assert asker(QUESTION) == "" and not asker.error
     req, = requests
@@ -90,7 +91,7 @@ def test_provider_secret_not_in_repr_or_redirect(monkeypatch):
 def test_redirected_response_not_accepted(monkeypatch):
     response = _reply(_choice())
     response.url = "https://other.invalid/"
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: response)
+    monkeypatch.setattr(model, "_open", lambda *_a, **_k: response)
     asker = model.Asker(PROVIDER, ["毛利率"])
     assert asker(QUESTION) == ""
     assert asker.error and response.url not in asker.error
@@ -98,7 +99,7 @@ def test_redirected_response_not_accepted(monkeypatch):
 
 def test_size_bound_applies_before_json_parsing(monkeypatch):
     response = io.BytesIO(_reply(_choice()).getvalue() + b" " * (2 * 1024 * 1024))
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: response)
+    monkeypatch.setattr(model, "_open", lambda *_a, **_k: response)
     asker = model.Asker(PROVIDER, ["毛利率"])
     assert asker(QUESTION) == "" and asker.error
     assert response.closed
@@ -111,7 +112,7 @@ def test_provider_failure_short_circuits_remaining_claims(monkeypatch):
         calls.append(req)
         raise TimeoutError(PROVIDER.api_key)
 
-    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    monkeypatch.setattr(model, "_open", fail)
     asker = model.Asker(PROVIDER, ["毛利率"])
     assert asker(QUESTION) == ""
     assert asker("另一个问题") == ""
@@ -129,7 +130,7 @@ def test_request_budget_is_shared_and_late_results_are_discarded(monkeypatch):
         return _reply(_choice())
 
     monkeypatch.setattr(model, "monotonic", lambda: now[0], raising=False)
-    monkeypatch.setattr(urllib.request, "urlopen", late)
+    monkeypatch.setattr(model, "_open", late)
     asker = model.Asker(PROVIDER, ["毛利率"])
     assert asker(QUESTION) == "毛利率"
     assert asker("另一条") == "" and asker.error
@@ -143,7 +144,7 @@ def test_request_budget_is_shared_and_late_results_are_discarded(monkeypatch):
     b'{"choices":[{"message":{"content":"quick ratio"}}],"error":{"message":"private"}}',
 ])
 def test_reject_ambiguous_or_corrupt_envelope(monkeypatch, raw):
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(raw))
+    monkeypatch.setattr(model, "_open", lambda *_a, **_k: io.BytesIO(raw))
     asker = model.Asker(PROVIDER, ["current ratio", "quick ratio"])
     assert asker(QUESTION) == ""
     assert asker.error and "private" not in asker.error
@@ -155,7 +156,7 @@ def test_partial_http_body_cannot_answer_even_with_valid_json_prefix(monkeypatch
     response.status = status
     # HTTPResponse.read1 在提前 EOF 时保留未读的 Content-Length。
     response.length = unread
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: response)
+    monkeypatch.setattr(model, "_open", lambda *_a, **_k: response)
     asker = model.Asker(PROVIDER, ["毛利率"])
     assert asker(QUESTION) == "" and asker.error
 
@@ -166,5 +167,54 @@ def test_normalization_budget_resets_between_requests(monkeypatch):
     expired = model.Asker(PROVIDER, ["毛利率"])
     now[0] += model.TIMEOUT_S
     assert expired(QUESTION) == "" and expired.error
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: _reply(_choice()))
+    assert not expired.consulted
+    monkeypatch.setattr(model, "_open", lambda *_a, **_k: _reply(_choice()))
     assert model.Asker(PROVIDER, ["毛利率"])(QUESTION) == "毛利率"
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("same_url", [True, False])
+def test_redirect_closed_before_reading_or_resending(monkeypatch, code, same_url):
+    """通过 urllib 的真实处理链，只在 HTTPS 发送层替换成内存响应。"""
+    endpoint = PROVIDER.base_url + "/chat/completions"
+    target = endpoint if same_url else "https://other.invalid/secret"
+    methods = []
+    reads = []
+
+    class Redirect(io.BytesIO):
+        msg = "private response"
+
+        def info(self):
+            return {"location": target}
+
+        def read(self, *args):
+            reads.append("read")
+            return super().read(*args)
+
+        def read1(self, *args):
+            reads.append("read1")
+            return super().read1(*args)
+
+    redirect = Redirect(b"private response")
+    redirect.code = code
+
+    def send(self, req):
+        methods.append(req.get_method())
+        if len(methods) == 1:
+            return redirect
+        # 若自动跟随，即使第二次 GET 给出了有效别名，也不可采纳。
+        reply = _reply(_choice())
+        reply.code = 200
+        reply.msg = "OK"
+        reply.url = target
+        reply.info = lambda: {}
+        return reply
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", send)
+    asker = model.Asker(PROVIDER, ["毛利率"])
+    result = asker(QUESTION)
+    assert methods == ["POST"]
+    assert redirect.closed and reads == []
+    assert result == "" and asker.error
+    for secret in [PROVIDER.api_key, target, endpoint, QUESTION, "private response"]:
+        assert secret not in asker.error

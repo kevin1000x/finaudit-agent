@@ -206,6 +206,21 @@ def _content(body: bytearray) -> str:
         raise ModelUnavailable("响应不是预期的形状") from None
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """在 urllib 读取重定向响应体或把 POST 改成 GET 之前终止。"""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise ModelUnavailable("端点发生重定向")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _open(req, timeout):
+    # 单独构建，避免修改进程内其他 urllib 客户端的行为。
+    return urllib.request.build_opener(_RejectRedirects).open(req, timeout=timeout)
+
+
 def _post(provider: Provider, system: str, user: str) -> str:
     payload = {
         "model": provider.name,
@@ -229,7 +244,7 @@ def _post(provider: Provider, system: str, user: str) -> str:
         )
         # 只把密钥给配置的端点。urllib 默认会复制普通头到重定向请求。
         req.add_unredirected_header("Authorization", "Bearer " + provider.api_key)
-        with urllib.request.urlopen(req, timeout=_remaining(deadline)) as r:
+        with _open(req, timeout=_remaining(deadline)) as r:
             if getattr(r, "url", req.full_url) != req.full_url:
                 raise ModelUnavailable("端点发生重定向")
             if getattr(r, "status", 200) != 200:
@@ -277,12 +292,12 @@ class Asker:
         self._deadline = monotonic() + TIMEOUT_S
 
     def __call__(self, question: str) -> str:
-        self.consulted = True
         if self.error:
             return ""
         token = _DEADLINE.set(self._deadline)
         try:
             _remaining(self._deadline)
+            self.consulted = True
             result = ask(self.provider, self.aliases, question)
             _remaining(self._deadline)
             return result
