@@ -23,9 +23,10 @@ LLM 客户端，注入仍然发生在服务的组装处（`service/api.py`）。
 
 ## 三件不做的事
 
-1. **不重试、不长等。** 同一份报告的多次归一共用 8 秒。一次失败，剩余声明按离线态处理。
+1. **不重试、不长等。** 同一份报告的多次归一共用 8 秒。一次失败后不再发新请求，
+   相同问题仍可沿用此前按时取得的归一结果。
    urllib 的 timeout 限制套接字操作，无法强制中断 DNS 或迟迟读不完的响应头。
-   每次读响应体和使用结果前都检查剩余时间，过期结果不采纳。
+   每次读响应体和首次采纳模型回复前都检查剩余时间，迟到的回复不采纳。
 2. **不吞掉「模型没接通」这件事。** 失败返回空串 ⇒ 整条路径退回离线态 ⇒
    认不出指标就**拒答**。拒答不是「降级成功」，它本来就是正确输出（`D-003`）；
    但「本来就没配模型」与「配了、这次没接通」是两回事，
@@ -48,6 +49,7 @@ import urllib.error
 import urllib.request
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 
@@ -290,8 +292,15 @@ class Asker:
         #: 调了但没问上的原因。`None` = 没这回事。
         self.error = None
         self._deadline = monotonic() + TIMEOUT_S
+        # D-010：只在本次核查中按题面摘要记录别名序号，不留题面或模型回显。
+        # None 表示已问过但无可复用的别名（含 NONE），与尚未问过区别开。
+        self._alias_indices: dict[bytes, int | None] = {}
 
     def __call__(self, question: str) -> str:
+        digest = sha256(question.encode("utf-8", "surrogatepass")).digest()
+        if digest in self._alias_indices:
+            index = self._alias_indices[digest]
+            return self.aliases[index] if index is not None else ""
         if self.error:
             return ""
         token = _DEADLINE.set(self._deadline)
@@ -300,6 +309,10 @@ class Asker:
             self.consulted = True
             result = ask(self.provider, self.aliases, question)
             _remaining(self._deadline)
+            # 这里只决定能否保留序号。首次回答原样交给 parse_intent 裁决。
+            self._alias_indices[digest] = next(
+                (i for i, alias in enumerate(self.aliases) if alias == result), None
+            )
             return result
         except ModelUnavailable as e:
             self.error = str(e)
