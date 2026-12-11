@@ -22,6 +22,7 @@ import json
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 
 import yaml
@@ -47,6 +48,7 @@ EXECUTABLE_IN_PHASE_2 = {"C1", "C2", "C3"}
 # `EVAL_CASES` §5 的归因分层。不允许「未知」。
 # 判分函数只报 FailureKind，统一由 attribute() 从机读状态归因（§5.3）。
 from .attribution import LAYERS, FailureKind, attribute, reachable_layers  # noqa: E402
+from .freeze import is_verify_suite  # noqa: E402
 
 PASS, FAIL, NOT_RUN, VOIDED = "PASS", "FAIL", "NOT_RUN", "VOIDED"
 
@@ -58,6 +60,9 @@ _EXPECTED: dict = {}
 MAX_VOID_RATIO = 0.10
 # §7 Phase 1 门第 2 条：C2 存活题数低于此值时，拒答准确率门不成立
 MIN_C2_SURVIVORS = 3
+
+# 同时限制十进制输入长度和指数，避免因极端指数展开而分配无界的中间结果。
+_MAX_DECIMAL_SIZE = 4096
 
 
 # --------------------------------------------------------------------------
@@ -158,9 +163,11 @@ def judge_refusal_case(case: dict, outcome, refusal_cls) -> CaseResult:
     ⚠️ **本函数不写层名。** 它报 `FailureKind`，层由 `attribution.attribute()` 算。
     """
     cid, cat = case["id"], case["category"]
-    want_code = case.get("judging", {}).get("refusal_code") or case.get("expected", {}).get(
-        "refusal_code"
-    )
+    want_code = (case.get("judging") or {}).get("refusal_code") or (
+        case.get("expected") or {}
+    ).get("refusal_code")
+    if cat == "C2" and not want_code:
+        return _fail(cid, cat, "题面缺少期望拒答码", FailureKind.WRONG_REFUSAL_CODE)
 
     if outcome is None:
         return _fail(cid, cat, "拒答码缺失或无效", FailureKind.WRONG_REFUSAL_CODE)
@@ -200,6 +207,16 @@ def _check_answer_fields(case: dict, answer) -> CaseResult | None:
     return None
 
 
+def _bounded_decimal(value) -> Decimal:
+    text = str(value)
+    if len(text) > _MAX_DECIMAL_SIZE:
+        raise ValueError
+    number = Decimal(text)
+    if not number.is_finite() or abs(number.as_tuple().exponent) > _MAX_DECIMAL_SIZE:
+        raise ValueError
+    return number
+
+
 def judge_answer_case(case: dict, answer) -> "CaseResult":
     """数值题的判定。**容差由题面自己声明**，不是运行器发明的。
 
@@ -207,8 +224,6 @@ def judge_answer_case(case: dict, answer) -> "CaseResult":
     （`EVAL_CASES` §3.1 的 schema）。运行器**不许**自己挑一个容差 ——
     那等于事后为难看的结果放宽标准。
     """
-    from decimal import Decimal, DecimalException, Underflow, localcontext
-
     cid, cat = case["id"], case["category"]
     exp = case.get("expected") or {}
     want = exp.get("value")
@@ -248,20 +263,20 @@ def judge_answer_case(case: dict, answer) -> "CaseResult":
     try:
         if not isinstance(tol, dict):
             raise ValueError
-        abs_tol = Decimal(str(tol.get("abs", 0)))
-        rel_tol = Decimal(str(tol.get("rel", 0)))
-        got, target = Decimal(str(answer.value)), Decimal(str(want))
-        if not all(v.is_finite() for v in (got, target, abs_tol, rel_tol)):
-            raise ValueError
+        abs_tol = _bounded_decimal(tol.get("abs", 0))
+        rel_tol = _bounded_decimal(tol.get("rel", 0))
+        got, target = _bounded_decimal(answer.value), _bounded_decimal(want)
         if abs_tol < 0 or rel_tol < 0:
             raise ValueError
-        with localcontext() as ctx:
-            ctx.traps[Underflow] = True  # 极小的非零差值不能静默舍成零
+        # 对齐指数最多补 2N 位，原数最多 N 位，再留一位进位。相对误差用乘法
+        # 交叉比较，避免除法舍入把刚超出容差的值判成相等。
+        with localcontext(prec=3 * _MAX_DECIMAL_SIZE + 1) as ctx:
+            ctx.traps[Inexact] = True
             diff = abs(got - target)
-            ok = diff <= abs_tol or (target != 0 and diff / abs(target) <= rel_tol)
+            ok = diff <= abs_tol or diff <= abs(target) * rel_tol
     except (DecimalException, ValueError):
         return _fail(
-            cid, cat, "数值校验失败，作答和标准值须为可运算的有限数，容差须有限且非负",
+            cid, cat, f"数值校验失败，数值须有限，容差须非负，长度和指数绝对值上限为 {_MAX_DECIMAL_SIZE}",
             FailureKind.VALUE_OUT_OF_TOLERANCE,
         )
     if not ok:
@@ -298,6 +313,10 @@ def load_cases(suite_dir: Path) -> list[dict]:
     return cases
 
 
+class _WrongSuite(ValueError):
+    """核查题与问答题使用不同判分器。"""
+
+
 def run_suite(
     suite_dir: Path, only_category: str | None = None, collect: dict | None = None
 ) -> dict:
@@ -321,8 +340,10 @@ def run_suite(
     from agent.answer import FixtureSource
     from semantic_layer.resolve import Refusal, Registry
 
-    registry = Registry.load(REPO_ROOT / "metrics")
     cases = load_cases(suite_dir)
+    if is_verify_suite(cases):
+        raise _WrongSuite("套件包含核查题，不能与问答题混跑。请用 python -m eval.verify_run 评测纯核查套件。")
+    registry = Registry.load(REPO_ROOT / "metrics")
     # 夹具按目录发现，**不硬编码文件名** —— 写死 `synthetic-01.yaml` 会让
     # 任何别的套件（含 `eval/testdata/sample-suite`）静默拿不到数据源，
     # 于是每道题都以 `UNAVAILABLE` 拒答：**红是红了，红的原因却不是它要测的那件事。**
@@ -772,7 +793,11 @@ def main(argv=None) -> int:
             print(f"  - {p}", file=sys.stderr)
         return 1
 
-    report = run_suite(suite_dir, args.category)
+    try:
+        report = run_suite(suite_dir, args.category)
+    except _WrongSuite as exc:
+        print(exc, file=sys.stderr)
+        return 2
     print(render(report))
 
     out_dir = Path(args.report) if args.report else (EVAL_ROOT / "runs")

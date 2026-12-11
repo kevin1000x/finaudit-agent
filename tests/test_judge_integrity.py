@@ -1,5 +1,6 @@
 """只动合成题和临时目录，核对判分需要的机读字段与冻结清单。"""
 
+import hashlib
 import shutil
 from dataclasses import replace
 from decimal import Decimal
@@ -10,6 +11,7 @@ import pytest
 from agent.answer import Answer
 from eval import run
 from eval.attribution import Attribution, LAYER_COMPUTATION, LAYER_DEFINITION, LAYER_INTENT
+from semantic_layer.resolve import Refusal, RefusalCode
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "eval" / "testdata" / "sample-suite"
@@ -85,6 +87,62 @@ def test_invalid_numbers_fail_without_aborting_evaluation(case, answer, value):
 def test_invalid_tolerance_cannot_admit_number(case, answer, tolerance):
     case["expected"]["tolerance"] = tolerance
     assert run.judge_answer_case(case, answer).status == run.FAIL
+
+
+@pytest.mark.parametrize("target,tolerance,boundary", [
+    ("0", {"abs": "1"}, "1"),
+    ("5", {"rel": "0.2"}, "6"),
+    ("-5", {"rel": "0.2"}, "-6"),
+])
+def test_never_round_an_out_of_bounds_answer_onto_the_boundary(
+    case, answer, target, tolerance, boundary,
+):
+    case["expected"].update(value=target, tolerance=tolerance)
+    at_limit = replace(answer, value=Decimal(boundary))
+    outside = replace(answer, value=Decimal(boundary + ".00000000000000000000000000001"))
+    assert run.judge_answer_case(case, at_limit).status == run.PASS
+    assert run.judge_answer_case(case, outside).status == run.FAIL
+
+
+@pytest.mark.parametrize("extreme", ["1e99999999999", "1e-99999999999"])
+def test_extreme_exponents_rejected_before_scaling(case, answer, extreme):
+    case["expected"]["tolerance"] = {"abs": extreme}
+    result = run.judge_answer_case(case, answer)
+    assert result.status == run.FAIL
+    assert "数值校验" in result.detail
+
+
+def test_c2_requires_expected_refusal_code():
+    case = {"id": "sample", "category": "C2", "judging": {"refusal_expected": True}}
+    outcome = Refusal(RefusalCode.METRIC_NOT_DEFINED, "未登记")
+    result = run.judge_refusal_case(case, outcome, Refusal)
+    assert result.status == run.FAIL
+    assert "拒答码" in result.detail
+    case["expected"] = {"refusal_code": "METRIC_NOT_DEFINED"}
+    assert run.judge_refusal_case(case, outcome, Refusal).status == run.PASS
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_verify_cases_rejected_before_any_scoring(tmp_path, monkeypatch, capsys, mixed):
+    suite = tmp_path / "sample"
+    if mixed:
+        shutil.copytree(SAMPLE, suite)
+    else:
+        (suite / "cases").mkdir(parents=True)
+    case = suite / "cases" / "V.yaml"
+    case.write_bytes(b"id: V\ncategory: V1\nconclusion: x\n")
+    digest = hashlib.sha256(case.read_bytes()).hexdigest()
+    with (suite / "SHA256SUMS").open("a", encoding="utf-8") as f:
+        f.write(f"{digest} *cases/V.yaml\n")
+    assert run.verify_freeze(suite) == (True, [])
+
+    monkeypatch.setattr(run, "EVAL_ROOT", tmp_path)
+    out = tmp_path / "results"
+    assert run.main(["--suite", suite.name, "--report", str(out)]) != 0
+    assert "eval.verify_run" in capsys.readouterr().err
+    assert not out.exists()
+    with pytest.raises(ValueError, match="eval.verify_run"):
+        run.run_suite(suite, "C2")
 
 
 @pytest.mark.parametrize("code", ["UNIT_SCALE_MISMATCH", "", None, ["UNAVAILABLE"]])

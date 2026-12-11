@@ -128,3 +128,51 @@ def test_timeout_before_first_attempt_does_not_count_as_call(monkeypatch, tmp_pa
     assert not result["model_consulted"] and "超时" in result["model_note"]
     assert not report["model_wired"]
     assert "未调用" in report["model_note"] and "超时" in report["model_note"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"refused": "false"},
+    {"refused": 0},
+    {"inherited": True},
+    {"inherited": "/"},
+    {"inherited": "600/20"},
+    {"not_inherited": [None]},
+])
+def test_no_coercion_of_refusal_or_context_expectations(tmp_path, bad):
+    suite = _suite(tmp_path, UNKNOWN, ALIAS)
+    last = suite / "cases" / "1.yaml"
+    case = yaml.safe_load(last.read_text(encoding="utf-8"))
+    if "refused" in bad:
+        case["expected"].update(bad)
+    else:
+        case["conclusion"] = "毛利率 91%"
+        case["expected"] = {"read_as": "STATEMENT", "claims": [
+            {"text": case["conclusion"], "verdict": "NOT_COVERED", **bad}
+        ]}
+    last.write_text(yaml.safe_dump(case), encoding="utf-8")
+    with pytest.raises(ValueError, match="1.yaml"):
+        run_suite(suite)
+
+
+def test_splitter_regression_is_scored_as_failure_not_rejected(tmp_path, monkeypatch):
+    text = "600519 2023 年毛利率 91.96%。归母净利率 50.6%"
+    suite = _suite(tmp_path, text)
+    path = suite / "cases" / "0.yaml"
+    case = yaml.safe_load(path.read_text(encoding="utf-8"))
+    case["expected"] = {"read_as": "STATEMENT", "claims": [
+        {"text": s, "verdict": "CONSISTENT"} for s in text.split("。")
+    ]}
+    path.write_text(yaml.safe_dump(case), encoding="utf-8")
+    monkeypatch.setattr(verify, "split_segments", lambda value: [value])
+    result, = run_suite(suite)["results"]
+    assert not result["passed"] and any("切分" in issue for issue in result["problems"])
+
+
+@pytest.mark.parametrize("code, value", [("UNAVAILABLE", "465"), ("JUNK", None)])
+def test_broken_refusal_is_not_a_valid_answer(code, value):
+    from agent.answer import Answer
+
+    case = {"expected": {"read_as": "QUESTION", "refused": True, "claims": []}}
+    report = verify.VerifyReport("问题", verify.ReadAs.QUESTION,
+                                 answer=Answer("问题", "", value=value, refusal={"code": code}))
+    assert not judge_case(case, report)["passed"]

@@ -41,7 +41,7 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from eval.freeze import _check_closed_verdicts, _pregate_verify_case, is_verify_suite  # noqa: E402
-from eval.run import MAX_VOID_RATIO, verify_freeze  # noqa: E402
+from eval.run import MAX_VOID_RATIO, _as_refusal, verify_freeze  # noqa: E402
 
 __all__ = [
     "judge_case",
@@ -157,6 +157,12 @@ def judge_case(case: dict, report) -> dict:
                         f"「{got.inherited}」"
                     )
 
+    if report.answer is not None and report.answer.refused:
+        from semantic_layer.resolve import Refusal
+
+        if not isinstance(_as_refusal(report.answer, Refusal), Refusal):
+            问题.append("拒答码无效或拒答同时给出了数值")
+
     # 拒答也要交付答案对象。缺失时不能跳过所有答案判据而通过。
     if 要的 == "QUESTION" and report.answer is None:
         问题.append("提问缺少答案（拒答也应附理由）")
@@ -229,7 +235,7 @@ def _load_verify_cases(suite_dir: Path) -> tuple[list[dict], list[dict]]:
             raise _InvalidSuite(f"{path.name} 的 conclusion 超出核查上限 {MAX_VERIFY_BYTES} 字节")
         if not isinstance(case.get("expected"), dict):
             raise _InvalidSuite(f"{path.name} 的 expected 必须是映射")
-        problems = _pregate_verify_case(path, case)
+        problems = _pregate_verify_case(path, case, freezing=False)
         if problems:
             raise _InvalidSuite("、".join(problems))
         cases.append(case)

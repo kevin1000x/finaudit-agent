@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -76,10 +77,15 @@ def _squeeze(text) -> str:
     return "".join(str(text or "").split())
 
 
-def _pregate_verify_case(path, case: dict) -> list:
-    """一份核查题面的前置门禁。"""
+def _pregate_verify_case(path, case: dict, *, freezing: bool = True) -> list:
+    """冻结前检查可构造性。运行已冻结题时仅查静态结构，切分与口径退化必须计分。"""
     problems: list[str] = []
     expected = case.get("expected") or {}
+
+    if not isinstance(expected, dict):
+        return [f"{path.name}：expected 必须是映射"]
+    if "refused" in expected and not isinstance(expected["refused"], bool):
+        problems.append(f"{path.name}：expected.refused 只接受布尔值")
 
     read_as = expected.get("read_as")
     if read_as not in READ_AS:
@@ -103,18 +109,19 @@ def _pregate_verify_case(path, case: dict) -> list:
     #    独立复核（2026-09-11）指出：原来写的是 `text not in 正文`，于是
     #    `text: 毛利率` 这种**切不出来**的期望能过门禁 —— 而 FREEZE.md 把这一条
     #    列成「这道门的要害」。措辞比实现强，就是一句不成立的话。
-    from agent.verify import split_segments
+    if freezing:
+        from agent.verify import split_segments
 
-    真的切出来的 = set(split_segments(正文))
+        真的切出来的 = set(split_segments(正文))
     for i, claim in enumerate(claims):
         if not isinstance(claim, dict):
             problems.append(f"{path.name}：claims[{i}] 不是映射")
             continue
         text = claim.get("text")
         verdict = claim.get("verdict")
-        if not text:
+        if not isinstance(text, str) or not text.strip():
             problems.append(f"{path.name}：claims[{i}] 缺 text")
-        elif " ".join(str(text).split()) not in 真的切出来的:
+        elif freezing and " ".join(text.split()) not in 真的切出来的:
             problems.append(
                 f"{path.name}：claims[{i}].text 不是这段话切出来的任何一段 —— "
                 "期望的切分必须真的能从这段话切出来（切出来的是：{})".format(
@@ -142,13 +149,17 @@ def _pregate_verify_case(path, case: dict) -> list:
         # 承接的两种声明形式：`inherited: "代码/年份"`（正向）与
         # `inherited: false` / `not_inherited: [...]`（反向，`N-86` ③）。
         inh = claim.get("inherited")
-        if isinstance(inh, str) and inh and len(inh.split("/")) != 2:
+        if "inherited" in claim and inh is not False and (
+            not isinstance(inh, str) or not re.fullmatch(r"[0-9]{6}/[0-9]{4}", inh)
+        ):
             problems.append(
                 f"{path.name}：claims[{i}].inherited 要写成「代码/年份」，得到 {inh!r}"
             )
         ni = claim.get("not_inherited")
         if ni is not None:
-            if not isinstance(ni, list) or not ni or any(not str(x).strip() for x in ni):
+            if not isinstance(ni, list) or not ni or any(
+                not isinstance(x, str) or not x.strip() for x in ni
+            ):
                 problems.append(
                     f"{path.name}：claims[{i}].not_inherited 要是一个非空字符串列表"
                 )
@@ -164,7 +175,7 @@ def _pregate_verify_case(path, case: dict) -> list:
         if not isinstance(want_answer, dict) or not want_answer:
             problems.append(f"{path.name}：expected.answer 要是一个非空映射")
         else:
-            未知 = sorted(set(want_answer) - {"metric_id", "value"})
+            未知 = sorted(set(want_answer) - {"metric_id", "value"}, key=str)
             if 未知:
                 problems.append(
                     f"{path.name}：expected.answer 里有判分器不认的键：{未知}"
@@ -182,7 +193,9 @@ def _pregate_verify_case(path, case: dict) -> list:
                     "静默丢精度，那条期望永远不可能命中"
                 )
             mid = want_answer.get("metric_id")
-            if mid:
+            if "metric_id" in want_answer and (not isinstance(mid, str) or not mid.strip()):
+                problems.append(f"{path.name}：expected.answer.metric_id 要是非空字符串")
+            elif freezing and mid:
                 from semantic_layer.resolve import Refusal
 
                 if isinstance(_registry().resolve(str(mid)), Refusal):
