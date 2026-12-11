@@ -38,7 +38,7 @@ import json
 import math
 import re
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, DecimalException, Underflow, getcontext, localcontext
 from pathlib import Path
 from typing import Any
@@ -943,6 +943,13 @@ def answer_question(
 
     flags = active_flags(defn, source.row)
     if isinstance(flags, Refusal):
+        # 抽取器保留原始 DSL 诊断。真实年报的读者需要知道尚未核验的是哪项披露。
+        if flags.missing_field and getattr(source, "is_real", False):
+            label = short_field_names(defn).get(flags.missing_field)
+            if label:
+                flags = replace(
+                    flags, detail=f"本系统尚未核验「{label}」，无法判断可比性标记，因此不提供计算结果。"
+                )
         return _refused(intent, digest, flags, dict(base), "passed")
 
     # `D-038 G1`：公式真正读到的那几个数。

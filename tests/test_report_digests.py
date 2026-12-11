@@ -270,3 +270,32 @@ def test_a_financial_amount_in_the_notes_still_requires_a_column(check_export):
     doc["provenance"][key] = {"page": 5, "column_header": None, "cell_state": "VALUE_PRESENT"}
     result = run("扣非归母净利润")
     assert result.refused and result.refusal["source"] == "answer:取数出处"
+
+
+@pytest.mark.parametrize(("code", "year"), [("600519", 2023), ("600309", 2019)])
+def test_unavailable_flag_explains_which_report_field_could_not_be_verified(code, year):
+    query = f"{code} {year}年经营现金流量比率"
+    _, body = api.answer_endpoint({"question": query})
+    answer = body["answer"]
+    assert answer["refused"] and answer["value"] is None and not answer["flags"]
+    reason = answer["refusal"]
+    assert reason["code"] == "UNEVALUABLE_CONDITION"
+    assert reason["source"] == "flags.period_length_mismatch"
+    assert "本报告期涵盖的月份数" in reason["detail"] and "未核验" in reason["detail"]
+    assert "is_missing()" not in body["page"] and "undefined_conditions" not in body["page"]
+    _, report = api.verify_endpoint({"text": query + "1.2"})
+    claim, = report["report"]["claims"]
+    assert claim["verdict"] == "NOT_COVERED"
+    assert reason["detail"] in claim["reason"]
+    assert reason["detail"] in "".join(report["evidence"][0].split())
+
+
+def test_missing_trigger_field_does_not_blame_the_company(check_export):
+    doc, run = check_export
+    del doc["rows"][0]["notes.restatement_flag"]
+    answer = run("毛利率")
+    assert answer.refused
+    refusal = answer.to_dict()["refusal"]
+    assert refusal["source"] == "flags.restated"
+    assert "本期是否经追溯重述或会计政策变更调整" in refusal["detail"]
+    assert "未披露" not in refusal["detail"] and "未核验" in refusal["detail"]

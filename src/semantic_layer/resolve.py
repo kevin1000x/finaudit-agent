@@ -73,6 +73,8 @@ class Refusal:
     # 只说「证据不足」不合格——复核者据此无从判断该去修哪一处。
     # 形如 `cninfo:hisAnnouncement/query` 或 `reconcile:balance_sheet_identity`。
     source: str | None = None
+    # 只在进程内传递实际缺失的操作数。序列化仍沿用 AC-02 固定键集。
+    missing_field: str | None = None
 
     def to_dict(self) -> dict:
         """AC-02 的交付形式：键名固定、可直接 json.dumps。"""
@@ -304,6 +306,8 @@ def active_flags(defn: MetricDefinition, row: dict) -> set | Refusal:
                 RefusalCode.UNEVALUABLE_CONDITION,
                 f"标记 {flag.name!r} 的触发条件求值失败：{flag.trigger!r}：{exc}",
                 metric_id=defn.metric_id,
+                source=f"flags.{flag.name}",
+                missing_field=exc.path if isinstance(exc, dsl.MissingOperandError) else None,
             )
     return active
 
