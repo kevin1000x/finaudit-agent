@@ -184,6 +184,39 @@ def _row_key(row):
     return None
 
 
+def _matches_location(field_name: str, where: dict, row: dict, year: int) -> bool:
+    """年报页码之外，校验列头中明确标出的年度与已声明的单元格状态。"""
+    page, column = where.get("page"), where.get("column_header")
+    if type(page) is not int or page <= 0 or not isinstance(column, str) or not column.strip():
+        return False
+    if "cell_state" in where:
+        state = where["cell_state"]
+        if state == CellState.EMPTY_CELL.name:
+            # 导出时空格按零列示。整行不存在、未核实和非零金额都不能使用这一状态。
+            value = _as_number(row.get(field_name))
+            if not _valid_number(value) or value != 0:
+                return False
+        elif state != CellState.VALUE_PRESENT.name or row.get(field_name) is None:
+            return False
+
+    # 同比增长率的上期比较金额来自当年报表列示的上年列。
+    prior = field_name.endswith("_prior_as_presented")
+    expected = year - 1 if prior else year
+    header = "".join(column.split())
+    years = {int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", header)}
+    if years and years != {expected}:
+        return False
+    if any(word in header for word in (("本期", "本年") if prior else ("上期", "上年"))):
+        return False
+    if field_name.startswith("bs."):
+        if "期初" in header or "年初" in header:
+            return False
+        date = re.search(r"\d{4}[年./-](\d{1,2})[月./-](\d{1,2})", header)
+        if date and (int(date[1]), int(date[2])) != (12, 31):
+            return False
+    return True
+
+
 class FixtureSource:
     """只读文件快照。选行不重读、重算哈希或重解 YAML。"""
 
@@ -274,13 +307,15 @@ class FixtureSource:
         # 单文件只有一行才能把页码映射到字段。布尔值不能当作页码 1。
         self._provenance = {}
         locations = data.get("provenance")
-        if self.is_real and len(rows) == 1 and isinstance(locations, dict):
+        if self.is_real and len(rows) == len(self._rows) == 1 and isinstance(locations, dict):
+            _, year = self.row_keys[0]
             for field_name, where in locations.items():
-                if not isinstance(where, dict):
+                if not isinstance(field_name, str) or not isinstance(where, dict):
                     continue
-                page, column = where.get("page"), where.get("column_header")
-                if type(page) is int and page > 0 and isinstance(column, str) and column.strip():
-                    self._provenance[field_name] = {"page": page, "column_header": column}
+                if _matches_location(field_name, where, rows[0], year):
+                    self._provenance[field_name] = {
+                        "page": where["page"], "column_header": where["column_header"],
+                    }
         self._select(stock_code, fiscal_year)
 
     def _select(self, stock_code, fiscal_year):
@@ -814,6 +849,19 @@ def answer_question(
     if blocked is not None:
         return _refused(intent, digest, blocked, dict(base), "refused")
 
+    # 字符串 "true" 不等于布尔真值，数字 1 又会与 True 比较相等。
+    # 按登记的字段类型核验，避免错误地增删可比性标记。
+    for field in defn.source_fields:
+        if field.enum_values and all(type(v) is bool for v in field.enum_values):
+            value = source.row.get(field.id)
+            if value is not None and type(value) is not bool:
+                return _refused(
+                    intent, digest,
+                    Refusal(RefusalCode.UNAVAILABLE, f"数据源字段 {field.id} 应为布尔值，无法确认标记。",
+                            metric_id=defn.metric_id, source="answer:字段值"),
+                    dict(base), "passed",
+                )
+
     # 在拒答条件拿字段与数值比较前，排除损坏的财务数字。缺失仍交给定义处理。
     for path in formula_fields:
         value = source.row.get(path)
@@ -841,7 +889,7 @@ def answer_question(
     ):
         return _refused(
             intent, digest,
-            Refusal(RefusalCode.UNAVAILABLE, "取数字段缺少有效的年报页码或列头，无法独立复核。",
+            Refusal(RefusalCode.UNAVAILABLE, "取数字段缺少有效的年报页码或列头，或列示期间、单元格状态与取值冲突，无法独立复核。",
                     metric_id=defn.metric_id, source="answer:取数出处"),
             dict(base), "passed",
         )

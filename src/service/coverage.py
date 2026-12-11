@@ -103,7 +103,6 @@ def sources(paths) -> tuple[FixtureSource, ...]:
     return tuple(files)
 
 
-@lru_cache(maxsize=1)
 def coverage() -> tuple:
     """只展示有唯一可定位来源的公司和年度，与实际取数遵守同一个判据。"""
     files = sources(source_paths())
@@ -113,6 +112,10 @@ def coverage() -> tuple:
         for src in files for code, year in src.row_keys
         if occurrences[code, year] == 1 and (code, year) not in src.conflicts
     )
+
+
+# 文件集合与核查入口每次同时发现。实际文件只在首次加载时解码，显式清理时也清除它。
+coverage.cache_clear = read_source.cache_clear
 
 
 def covered(stock_code, fiscal_year) -> bool:

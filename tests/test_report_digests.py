@@ -55,3 +55,78 @@ def test_two_claims_do_not_share_a_document_digest():
     for key in ("source_pdf_sha256", "extraction_sha256"):
         assert one[key] in body["evidence"][0] and one[key] not in body["evidence"][1]
         assert two[key] in body["evidence"][1] and two[key] not in body["evidence"][0]
+
+
+@pytest.fixture
+def check_export(tmp_path):
+    from agent.answer import FixtureSource, answer_question
+
+    doc = yaml.safe_load((ROOT / "data/extracted/600519_2023.yaml").read_bytes())
+
+    def run(metric):
+        path = tmp_path / "test-export.yaml"
+        path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+        return answer_question(f"600519 2023年{metric}", api._registry(), source=FixtureSource(path))
+
+    return doc, run
+
+
+@pytest.mark.parametrize(("field", "column", "metric"), [
+    ("is.operating_cost", "2022年度", "毛利率"),
+    ("is.operating_revenue_current", "2023年及2022年", "毛利率"),
+    ("is.operating_revenue_current", "上期金额", "毛利率"),
+    ("is.operating_revenue_prior_as_presented", "2023年度", "营业收入同比增长率"),
+    ("is.operating_revenue_prior_as_presented", "本期金额", "营业收入同比增长率"),
+    ("bs.total_assets", "2022年12月31日", "资产负债率"),
+    ("bs.total_assets", "2023年1月1日", "资产负债率"),
+    ("bs.total_assets", "期初余额", "资产负债率"),
+])
+def test_wrong_column_cannot_authorize_a_calculation(check_export, field, column, metric):
+    doc, run = check_export
+    doc["provenance"][field]["column_header"] = column
+    answer = run(metric)
+    assert answer.refused and answer.value is None
+    assert answer.refusal["source"] == "answer:取数出处"
+
+
+@pytest.mark.parametrize("state", ["EMPTY_CELL", "ROW_ABSENT", "unknown", True, None])
+def test_cannot_assign_a_nonzero_amount_to_an_empty_or_missing_cell(check_export, state):
+    doc, run = check_export
+    doc["provenance"]["is.operating_cost"]["cell_state"] = state
+    answer = run("毛利率")
+    assert answer.refused and answer.refusal["source"] == "answer:取数出处"
+
+
+@pytest.mark.parametrize("bad", [1, "true", "false", 0, "是", []])
+def test_malformed_boolean_flag_does_not_silently_remove_a_warning(check_export, bad):
+    doc, run = check_export
+    doc["rows"][0]["notes.restatement_flag"] = bad
+    answer = run("营业收入同比增长率")
+    assert answer.refused and answer.value is None
+    assert "notes.restatement_flag" in answer.refusal["detail"]
+
+
+def test_legal_prior_column_flag_and_empty_zero_still_work(check_export):
+    doc, run = check_export
+    growth = run("营业收入同比增长率")
+    assert not growth.refused and "restated" in growth.flags
+    assert growth.provenance["is.operating_revenue_prior_as_presented"]["column_header"] == "2022年度"
+    assert not run("有息负债率").refused
+    doc["provenance"]["is.operating_revenue_prior_as_presented"]["column_header"] = "上期金额"
+    assert not run("营业收入同比增长率").refused
+
+
+def test_coverage_and_lookup_see_the_same_set_of_files(tmp_path, monkeypatch):
+    from service import coverage
+
+    monkeypatch.setattr(coverage, "SOURCE_DIRS", (("real", tmp_path),))
+    raw = (ROOT / "data/extracted/600519_2023.yaml").read_bytes()
+    (tmp_path / "one.yaml").write_bytes(raw)
+    coverage.coverage.cache_clear()
+    try:
+        assert coverage.covered("600519", 2023)
+        (tmp_path / "two.yaml").write_bytes(raw)
+        assert api._pick_source().at("600519", 2023).conflict
+        assert not coverage.covered("600519", 2023)
+    finally:
+        coverage.coverage.cache_clear()
