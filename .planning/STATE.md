@@ -8,7 +8,7 @@ status: phase-2-partial-phase-3-offline-verified
 stopped_at: "按 D-047 不单独组织 R-3，AC-06 仍 UNVERIFIED。现有线上入口限团队。"
 last_updated: "2026-12-11"
 last_activity: 2026-12-11
-last_activity_desc: "本机核查页、离线条文与年报段落定位、C4 引文回归和 C5 对照已验证。"
+last_activity_desc: "逐条证据与口径复算、本机核查页和配套 React 工作台已联调。C4 引文与 C5 对照保留离线验证。"
 progress:
   total_phases: 6
   completed_phases: 5   # 0、1、1.5、3、4
@@ -88,7 +88,7 @@ Task 3 人工检查点由操作者指定复核 SC-2 / SC-3 / SC-4 三条，**复
 | PLAN | ✅ Phase 1（8 份）、Phase 1.5（7 份，全部执行完）；**Phase 0 已起草 1 份** | `.planning/phases/01-semantic-layer/`、`01.5-data-ingestion/`、`00-cninfo-empirical/` |
 | IMPLEMENT | ✅ Phase 1 全部落地 | `src/semantic_layer/`、`metrics/`、`eval/` |
 | VERIFY | ✅ Phase 1、Phase 1.5 均已收口 | `docs/agent/VERIFICATION.md` §Phase 1 / §C / §D |
-| REVIEW | 已复核本轮新增实现 | 引文和执行哈希、跨段检索、链接与超长输入、浏览器鉴权 |
+| REVIEW | 已复核本轮新增实现 | 数值解析、执行哈希、声明与证据对齐、模型异常、请求校验、前端联调 |
 
 [H3 对照](../docs/agent/phase-03/H3.md)已执行，当前材料未证明建图必要性。
 
@@ -97,9 +97,9 @@ Task 3 人工检查点由操作者指定复核 SC-2 / SC-3 / SC-4 三条，**复
 | | |
 |---|---|
 | 指标定义 | **20 / 20** 合规，`advisory_only` 19.0%，未分类 0 |
-| 测试 | 2026-12-11 Python 3.12.14 干净检出 1,268 项通过，17 项依赖外部 PDF。含三份巨潮原件的结果见[复核记录](../docs/agent/phase-02/WEB.md)。 |
+| 测试 | 2026-12-11 Python 3.12.14 干净检出 1,581 项通过，17 项依赖外部 PDF。含三份巨潮原件的结果见[复核记录](../docs/agent/phase-02/WEB.md)。 |
 | 门禁 | **5 道**，与 CI `gates.yml` 逐条相同：pytest / `semantic_layer scan` / `validate` / `check_xrefs` / **`check_gates`**（门禁的门禁，按引入顺序叫「第六道门」），CI 上另跑冻结校验；**供应链 `verify_deps.py` 单独跑，不串进提交链**（它走网络）。⚠️ 2026-11-01 校准：这一格原先写「6 道（第六道 `tests/test_plan_waves.py`）」—— 它本来就在 pytest 里（`testpaths = ["tests"]`），不是独立的一道。第五道（阅读台账）已于 2026-09-11 随 `references/` 移出（`D-043`） |
-| 生产代码 | `src/semantic_layer/` **11 模块**；`src/extractor/` **12 模块**；`src/agent/` **5 模块**（09-11 新增 `verify.py`）；`src/service/` 含本地复核页（零 Web 框架依赖），`src/knowledge/` 独立运行 |
+| 生产代码 | `src/semantic_layer/` **11 模块**；`src/extractor/` **12 模块**；`src/agent/` **6 模块**（含 `quantities.py`）；`src/service/` 含本地复核页（零 Web 框架依赖），`src/knowledge/` 独立运行 |
 | 映射表 | PDF 侧 5 份 **30 / 30**（相等断言）；AKShare 对照侧 3 份 **24 / 30**（**子集**断言，`C-13`） |
 | 依赖 | `pyyaml` / `pdfplumber` + `akshare`（`crosscheck` extra，不进主依赖）。🔴 供应链门禁在 akshare 下载量一项上**红着**，是 `D-036` 裁过的已知状态 |
 | 评测集 | frozen-01 @ `2026-08-15T14:47:51Z`（21 文件）｜ frozen-02 ｜ ~~frozen-03 @ `2026-09-10T22:02:11Z`（14 文件）~~ **已整批作废**（`D-045`，3/14 = 21.4% > 10%）｜ **frozen-04 @ `2026-10-31T13:58:21Z`（18 文件，核查层）** |
