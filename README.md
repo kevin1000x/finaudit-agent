@@ -190,7 +190,8 @@ python -m service                          # 本机核查页，浏览器打开�
 [本机复核页](docs/agent/phase-02/WEB.md)可按年报和指标提问、查看处理进度和逐条证据，生成只预填输入的复算链接。
 链接包含完整输入，仅分享可公开内容。接收方也需要在本机启动服务。
 
-[配套 React 工作台](https://github.com/kevin1000x/cninfo-analyzer-web/tree/2ebf16f3e71680f050f6f66986b9b4549c17fa42)的 `#/audit` 页支持按判定筛选、展开证据、复制完整报告。
+[配套 React 工作台](https://github.com/kevin1000x/cninfo-analyzer-web/tree/50fdb70300e7feb0e0a70354d28e754857c8fd06)的 `#/audit` 页支持检索指标、按判定筛选、展开证据并复制完整报告。
+真实年报可粘贴本地计算的 SHA-256 与证据页核对，无需上传 PDF。指纹相同只说明文件一致。
 两种界面共用核查逻辑。[联调方法与测试结果](docs/agent/phase-02/WEB.md#工作台联调)可在本机复现。
 
 只用 JSON 接口时，先关闭上面的本机服务，另开终端执行 curl。
