@@ -150,9 +150,10 @@ def test_malformed_source_does_not_hide_valid_rows(sources, bad):
     assert body["answer"]["value"] == "0.4"
 
 
-def test_broken_yaml_does_not_hide_valid_sources(sources):
+@pytest.mark.parametrize("invalid", ["rows: [", "rows: !!bool foo", "rows: !!timestamp foo", 'rows: !!int ""'])
+def test_broken_yaml_does_not_hide_valid_sources(sources, invalid):
     write, _ = sources
-    write({}, "broken").write_text("rows: [", encoding="utf-8")
+    write({}, "broken").write_text(invalid, encoding="utf-8")
     write(sample())
     assert cov.covered("900888", 2024)
     assert api.answer_endpoint({"question": QUESTION})[1]["answer"]["value"] == "0.4"

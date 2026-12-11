@@ -135,10 +135,10 @@ def _flag_descriptions(metrics_dir: Path | str) -> dict:
 
 def _load_row(spec: str) -> dict:
     """`path#key` → 该 YAML 文件里 key 对应的一行数据。键不存在是调用错误。"""
-    import yaml
+    from ._yaml import load_yaml
 
     raw_path, _, key = spec.partition("#")
-    data = yaml.safe_load(Path(raw_path).read_text(encoding="utf-8"))
+    data = load_yaml(Path(raw_path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise KeyError(f"{raw_path}：顶层必须是映射")
     if not key:
@@ -183,7 +183,7 @@ def _cmd_resolve(args) -> int:
 
     try:
         row = _load_row(args.row)
-    except (OSError, KeyError) as exc:
+    except (OSError, KeyError, ValueError) as exc:
         print(f"行数据不可用：{exc}", file=sys.stderr)
         return 2
 

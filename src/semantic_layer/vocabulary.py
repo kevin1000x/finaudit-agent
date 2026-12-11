@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
+from ._yaml import load_yaml
 
 __all__ = ["Flag", "Vocabulary", "load_vocabulary", "DEFAULT_VOCABULARY_PATH"]
 
@@ -61,19 +61,11 @@ class Vocabulary:
         return {n for n, f in self.flags.items() if f.scope == "system"}
 
 
-class _VocabularyLoader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
-        result = super().construct_mapping(node, deep)
-        if len(result) != len(node.value):
-            raise ValueError(f"词表第 {node.start_mark.line + 1} 行开始的映射含重复键")
-        return result
-
-
 def load_vocabulary(path: Path | str = DEFAULT_VOCABULARY_PATH) -> Vocabulary:
     try:
-        raw = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_VocabularyLoader)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"{path}：词表 YAML 解析失败") from exc
+        raw = load_yaml(Path(path).read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path}：词表 YAML 解析失败，{exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"{path}：词表顶层必须是映射")
     entries = raw.get("flags")

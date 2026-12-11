@@ -47,6 +47,7 @@ from extractor.formula import evaluate_formula, field_refs, parse_formula
 from extractor.pipeline import PLACEHOLDER_TEXTS
 from extractor.record import CellState, RetrievalOutcome
 from semantic_layer import dsl
+from semantic_layer._yaml import load_yaml
 from semantic_layer.definition import MetricDefinition
 from semantic_layer.explain import (
     appendix_blocks,
@@ -161,19 +162,6 @@ def _valid_number(value) -> bool:
     return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
-def _load_source(raw: bytes):
-    import yaml
-
-    class UniqueLoader(yaml.SafeLoader):
-        def construct_mapping(self, node, deep=False):
-            result = super().construct_mapping(node, deep)
-            if len(result) != len(node.value):
-                raise ValueError("数据源映射含重复键")
-            return result
-
-    return yaml.load(raw.decode("utf-8"), Loader=UniqueLoader)
-
-
 def _row_key(row):
     """拒绝布尔值、浮点数等可被 int() 强转到别的年度的键。"""
     if not isinstance(row, dict):
@@ -234,7 +222,7 @@ class FixtureSource:
         self.path = Path(path)
         self._raw = self.path.read_bytes()
         self.sha256 = hashlib.sha256(self._raw).hexdigest()
-        data = _load_source(self._raw)
+        data = load_yaml(self._raw.decode("utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
             raise ValueError("数据源和 meta 须为映射")
         meta = data.get("meta", {})

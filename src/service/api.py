@@ -188,7 +188,8 @@ def _flags(registry: Registry | None = None):
     return (registry or _registry()).vocabulary.descriptions
 
 
-# 覆盖清单与核查服务应复用同一批只读快照，保留原有清缓存入口。
+# 释义和注册表共享一份快照，原有的清缓存入口也必须刷新同一份数据。
+_flags.cache_clear = _registry.cache_clear
 _source = cov.read_source
 
 

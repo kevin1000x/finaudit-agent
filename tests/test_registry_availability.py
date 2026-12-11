@@ -15,7 +15,10 @@ from service import api
 ROOT = Path(__file__).resolve().parents[1]
 METRICS = ROOT / "metrics"
 QUERY = "600519 2023 年毛利率"
-BROKEN = [None, "", "flags: []", "flags: null", "flags: 3", "flags: ["]
+BROKEN = [
+    None, "", "flags: []", "flags: null", "flags: 3", "flags: [",
+    "flags: !!bool foo", 'flags: !!int ""', "flags: !!timestamp foo", "flags: " + "[" * 800,
+]
 
 
 @pytest.fixture
@@ -142,3 +145,12 @@ def test_repeated_key_cannot_silently_disable_a_comparability_warning(tmp_path):
     )
     with pytest.raises(ValueError, match="重复"):
         load_vocabulary(path)
+
+
+@pytest.mark.parametrize("row", ["version: !!timestamp test", "version: !!bool 42", "version: 1\nversion: 2"])
+def test_invalid_definition_cannot_replace_a_value_or_abort_validation(tmp_path, row):
+    from semantic_layer.definition import load_definition
+
+    path = tmp_path / "bad.yaml"
+    path.write_text("metric_id: sample\n" + row, encoding="utf-8")
+    assert load_definition(path).parse_error
