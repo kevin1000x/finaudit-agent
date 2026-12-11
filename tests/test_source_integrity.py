@@ -183,7 +183,7 @@ def test_at_reuses_snapshot_and_never_shares_mutable_rows(sources, monkeypatch):
     path = write(doc)
     original = FixtureSource(path)
     path.write_text("rows: []", encoding="utf-8")
-    monkeypatch.setattr(yaml, "safe_load", lambda *_: pytest.fail("行选择不应重复解析 YAML"))
+    monkeypatch.setattr(yaml, "load", lambda *_: pytest.fail("行选择不应重复解析 YAML"))
     one = original.at("900888", 2024)
     one.row["notes.business_combination_type"].clear()
     one.row["is.operating_cost"] = 0
@@ -225,15 +225,57 @@ def test_warm_service_uses_one_snapshot_for_coverage_and_many_claims(sources, mo
     api._flags()
     api._registry()
     loads = []
-    load = yaml.safe_load
+    load = yaml.load
 
     def record(*args, **kwargs):
         loads.append(1)
         return load(*args, **kwargs)
 
-    monkeypatch.setattr(yaml, "safe_load", record)
+    monkeypatch.setattr(yaml, "load", record)
     assert cov.covered("900888", 2024)
     text = "，".join(["900888 2024年毛利率40%"] * 24)
     report = api.verify_endpoint({"text": text})[1]["report"]
     assert report["counts"]["CONSISTENT"] == 24
     assert len(loads) == 1
+
+
+@pytest.mark.parametrize("duplicate", [
+    "  is.operating_cost: '1200'", "  kind: real", "    page: 7",
+])
+def test_duplicate_yaml_fields_are_not_silently_overwritten(sources, duplicate):
+    write, _ = sources
+    path = write(sample())
+    raw = path.read_text(encoding="utf-8")
+    assert duplicate in raw
+    replacement = duplicate.split(":")[0] + ": 0"
+    path.write_text(raw.replace(duplicate, duplicate + "\n" + replacement, 1), encoding="utf-8")
+    assert not cov.covered("900888", 2024)
+    _, body = api.answer_endpoint({"question": QUESTION})
+    assert body["answer"]["refused"] and body["answer"]["value"] is None
+
+
+@pytest.mark.parametrize("question", [
+    "乙公司 2024年毛利率是多少", "乙公司（900888）2024年毛利率是多少",
+])
+def test_name_from_another_file_does_not_authorize_a_real_row(sources, question):
+    write, synthetic = sources
+    write(sample())
+    write({"entities": [{"short_name": "乙公司", "stock_code": "900888"}],
+           "rows": []}, "other", directory=synthetic)
+    _, body = api.answer_endpoint({"question": question})
+    answer = body["answer"]
+    assert answer["refused"] and "冲突" in answer["refusal"]["detail"]
+    assert "source_pdf_sha256" not in answer["evidence"]
+    assert "annual-report:" not in answer["evidence"]["data_source"]
+    for good in ("甲公司 2024年毛利率", QUESTION):
+        assert api.answer_endpoint({"question": good})[1]["answer"]["value"] == "0.4"
+
+
+@pytest.mark.parametrize("value", ["1e1000000", "1e-1000009", "1e-999999"])
+def test_extreme_decimal_is_rejected_before_overflow(sources, value):
+    write, _ = sources
+    doc = sample()
+    doc["rows"][0]["is.operating_revenue_current"] = value
+    write(doc)
+    _, body = api.answer_endpoint({"question": QUESTION})
+    assert body["answer"]["refused"] and body["answer"]["value"] is None

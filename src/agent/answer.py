@@ -35,10 +35,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, DecimalException, Underflow, getcontext, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +66,7 @@ from semantic_layer.resolve import (
 )
 
 from .gate import GateRequest, execute, pre_execute
-from .intent import Intent, parse_intent
+from .intent import Intent, _mentions, parse_intent
 
 __all__ = [
     "REQUIRED_ANSWER_EVIDENCE",
@@ -152,6 +153,27 @@ def _plain_full_name(value):
     return text or None
 
 
+def _valid_number(value) -> bool:
+    """保留来源类型。布尔值不能冒充金额，超出十进制上下文的指数不能参与求值。"""
+    if isinstance(value, Decimal):
+        ctx = getcontext()
+        return value.is_finite() and ctx.Emin <= value.adjusted() <= ctx.Emax
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def _load_source(raw: bytes):
+    import yaml
+
+    class UniqueLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            result = super().construct_mapping(node, deep)
+            if len(result) != len(node.value):
+                raise ValueError("数据源映射含重复键")
+            return result
+
+    return yaml.load(raw.decode("utf-8"), Loader=UniqueLoader)
+
+
 def _row_key(row):
     """拒绝布尔值、浮点数等可被 int() 强转到别的年度的键。"""
     if not isinstance(row, dict):
@@ -166,12 +188,10 @@ class FixtureSource:
     """只读文件快照。选行不重读、重算哈希或重解 YAML。"""
 
     def __init__(self, path, stock_code=None, fiscal_year=None, *, allow_real=True):
-        import yaml
-
         self.path = Path(path)
         self._raw = self.path.read_bytes()
         self.sha256 = hashlib.sha256(self._raw).hexdigest()
-        data = yaml.safe_load(self._raw.decode("utf-8"))
+        data = _load_source(self._raw)
         if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
             raise ValueError("数据源和 meta 须为映射")
         meta = data.get("meta", {})
@@ -711,8 +731,20 @@ def answer_question(
     # 所以在此之前 `data_source` 已经能说清「是哪一份夹具」—— 不留空。
     # 即使传来的是已选行的副本，也重新从快照定位，避免把其他公司或改过的数带进来。
     if source is not None and (source.stock_code is None or isinstance(source, FixtureSource)):
+        names = getattr(source, "entity_names", {})
         source = source.at(intent.entity, intent.period)
         base["data_source"] = source.batch_id
+        # 合表只负责找代码。文件甲登记的名字不能借文件乙同码的行核查。
+        if isinstance(source, FixtureSource) and source.found and any(
+            source.entity_names.get(name) != intent.entity for _, name in _mentions(intent.question, names)
+        ):
+            base["data_source"] = f"名称与取数来源冲突：{source.fixture_id}@{source.sha256[:12]}"
+            return _refused(
+                intent, digest,
+                Refusal(RefusalCode.UNAVAILABLE, "公司名与所选数据源的主体标注冲突，无法核对。",
+                        metric_id=intent.metric_id, source="answer:数据源冲突"),
+                dict(base), "not_reached",
+            )
 
     # 🔴 **走 `registry.resolve()`，不是 `definitions.get()`。**
     # 只有 `resolve()` 会跑 `validate_definition`（9 条 Requirement）并在不合规时
@@ -785,9 +817,7 @@ def answer_question(
     # 在拒答条件拿字段与数值比较前，排除损坏的财务数字。缺失仍交给定义处理。
     for path in formula_fields:
         value = source.row.get(path)
-        if value is not None and (
-            type(value) not in (int, float, Decimal) or not Decimal(str(value)).is_finite()
-        ):
+        if value is not None and not _valid_number(value):
             return _refused(
                 intent, digest,
                 Refusal(RefusalCode.UNAVAILABLE, f"数据源字段 {path} 不是有效的财务数字。",
@@ -819,7 +849,17 @@ def answer_question(
     # ── 计算：唯一入口，无条件先过闸门 ────────────────────────────
     tree = parse_formula(str(defn.formula))
     # **同一个 `req`** —— `execute()` 会再无条件过一遍闸门，校的就是上面那一套树。
-    record = execute(req, run=lambda _req: evaluate_formula(tree, source))
+    try:
+        with localcontext() as ctx:
+            ctx.traps[Underflow] = True
+            record = execute(req, run=lambda _req: evaluate_formula(tree, source))
+    except DecimalException:
+        return _refused(
+            intent, digest,
+            Refusal(RefusalCode.UNEVALUABLE_CONDITION, "输入数值超出可计算范围，无法核对。",
+                    metric_id=defn.metric_id, source="answer:字段值"),
+            dict(base), "passed",
+        )
     value = record.result
     if isinstance(value, Refusal):
         return _refused(intent, digest, value, dict(base), "passed")
