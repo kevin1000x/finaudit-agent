@@ -130,3 +130,33 @@ def test_coverage_and_lookup_see_the_same_set_of_files(tmp_path, monkeypatch):
         assert not coverage.covered("600519", 2023)
     finally:
         coverage.coverage.cache_clear()
+
+
+@pytest.mark.parametrize("field", ["notes.consolidation_scope_change", "notes.restatement_flag"])
+@pytest.mark.parametrize("value", ["true", 1])
+def test_boolean_trigger_operands_must_be_boolean_even_without_enum(check_export, field, value):
+    doc, run = check_export
+    doc["rows"][0][field] = value
+    metric = "少数股东权益占比" if field.endswith("scope_change") else "毛利率"
+    result = run(metric)
+    assert result.refused and field in result.refusal["detail"]
+
+
+@pytest.mark.parametrize("header", [
+    "2023年上半年", "2023年第一季度", "2023年1-6月", "2023年1月1日-2023年6月30日",
+    "2023/01/01—2023/09/30", "2023年Q1", "2023年下半年", "本年1至3月",
+])
+def test_partial_period_column_is_not_a_full_year(check_export, header):
+    doc, run = check_export
+    doc["provenance"]["is.operating_cost"]["column_header"] = header
+    result = run("毛利率")
+    assert result.refused and result.refusal["source"] == "answer:取数出处"
+
+
+@pytest.mark.parametrize("header", [
+    "2023年度", "本期金额", "2023年1-12月", "2023年1月1日至2023年12月31日", "2023/01/01—2023/12/31",
+])
+def test_matching_annual_column_is_still_accepted(check_export, header):
+    doc, run = check_export
+    doc["provenance"]["is.operating_cost"]["column_header"] = header
+    assert not run("毛利率").refused

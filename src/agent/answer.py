@@ -66,7 +66,7 @@ from semantic_layer.resolve import (
 )
 
 from .gate import GateRequest, execute, pre_execute
-from .intent import Intent, _mentions, parse_intent
+from .intent import Intent, _mentions, parse_intent, sub_annual_period
 
 __all__ = [
     "REQUIRED_ANSWER_EVIDENCE",
@@ -184,6 +184,15 @@ def _row_key(row):
     return None
 
 
+# 先识别完整年度区间，再检查剩余的季度和月份，避免把 1 至 12 月误判成月报。
+_DATE_YEAR = r"(?:\d{4}[年./-])?"
+_YEAR_SPAN = re.compile(
+    rf"(?<!\d){_DATE_YEAR}0?1(?:[月./-]0?1日?|月)?[-~～—–至到]"
+    rf"{_DATE_YEAR}12(?:[月./-]31日?|月)(?!\d)"
+)
+_CLOSING_DATE = re.compile(r"(?<!\d)(?:\d{4}[年./-])?12[月./-]31日?(?!\d)")
+
+
 def _matches_location(field_name: str, where: dict, row: dict, year: int) -> bool:
     """年报页码之外，校验列头中明确标出的年度与已声明的单元格状态。"""
     page, column = where.get("page"), where.get("column_header")
@@ -211,10 +220,10 @@ def _matches_location(field_name: str, where: dict, row: dict, year: int) -> boo
     if field_name.startswith("bs."):
         if "期初" in header or "年初" in header:
             return False
-        date = re.search(r"\d{4}[年./-](\d{1,2})[月./-](\d{1,2})", header)
-        if date and (int(date[1]), int(date[2])) != (12, 31):
-            return False
-    return True
+        rest = _CLOSING_DATE.sub("", header)
+    else:
+        rest = _YEAR_SPAN.sub("", header)
+    return not sub_annual_period(rest) and not re.search(r"\d{4}[./-]\d{1,2}", rest)
 
 
 class FixtureSource:
@@ -616,12 +625,28 @@ def _condition_inputs(defn: MetricDefinition, refusal, row: dict) -> dict:
 
 
 def _walk_tree(node):
-    """遍历 dsl 树。与 `gate._walk` 同形，但这里只用来找 `FieldRef`，不做检查。"""
+    """遍历已解析的条件，定位字段引用和比较节点。"""
     yield node
     for attr in ("operand", "left", "right"):
         child = getattr(node, attr, None)
         if child is not None and not isinstance(child, (str, int, float, bool)):
             yield from _walk_tree(child)
+
+
+def _boolean_fields(defn: MetricDefinition, trees) -> set[str]:
+    """按登记枚举及条件中实际比较的布尔字面量判定，兼容未列举真假的标记字段。"""
+    paths = {
+        field.id for field in defn.source_fields
+        if field.enum_values and all(type(v) is bool for v in field.enum_values)
+    }
+    for tree in trees:
+        for node in _walk_tree(tree):
+            if not isinstance(node, dsl.Compare):
+                continue
+            for ref, lit in ((node.left, node.right), (node.right, node.left)):
+                if isinstance(ref, dsl.FieldRef) and isinstance(lit, dsl.Literal) and type(lit.value) is bool:
+                    paths.add(ref.path)
+    return paths
 
 
 def _shown(value) -> str:
@@ -851,16 +876,15 @@ def answer_question(
 
     # 字符串 "true" 不等于布尔真值，数字 1 又会与 True 比较相等。
     # 按登记的字段类型核验，避免错误地增删可比性标记。
-    for field in defn.source_fields:
-        if field.enum_values and all(type(v) is bool for v in field.enum_values):
-            value = source.row.get(field.id)
-            if value is not None and type(value) is not bool:
-                return _refused(
-                    intent, digest,
-                    Refusal(RefusalCode.UNAVAILABLE, f"数据源字段 {field.id} 应为布尔值，无法确认标记。",
-                            metric_id=defn.metric_id, source="answer:字段值"),
-                    dict(base), "passed",
-                )
+    for field_id in sorted(_boolean_fields(defn, trees)):
+        value = source.row.get(field_id)
+        if value is not None and type(value) is not bool:
+            return _refused(
+                intent, digest,
+                Refusal(RefusalCode.UNAVAILABLE, f"数据源字段 {field_id} 应为布尔值，无法确认标记。",
+                        metric_id=defn.metric_id, source="answer:字段值"),
+                dict(base), "passed",
+            )
 
     # 在拒答条件拿字段与数值比较前，排除损坏的财务数字。缺失仍交给定义处理。
     for path in formula_fields:
