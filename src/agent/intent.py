@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
+from .periods import _PERIOD, sub_annual_period
 from .qualifiers import denominator_conflict, period_marker, separate_scope
 from .quantities import HEADING_UNIT
 
@@ -43,35 +44,8 @@ __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_a
 
 #: 六位股票代码。四位的年份不会误命中。
 _ENTITY = re.compile(r"(?<!\d)(\d{6})(?!\d)")
-#: 单独的四位数可能是金额、条号或准则版本。并列年份允许共用末尾的「年」。
-_PERIOD = re.compile(
-    r"(?<!\d)((?:19|20)\d{2})(?:\s*年|(?=\s*[-–—~至到、和与及或]\s*(?:19|20)\d{2}\s*年))"
-)
-
 # 在问答和声明的数字遮罩中共用。保留匹配的原始位置，避免挖掉数字后偏移。
 _QUANTITY = re.compile(r"\s*" + HEADING_UNIT, re.IGNORECASE)
-_MONTH_DAY = r"(?:0?[1-9]|1[0-2])\s*{sep}\s*(?:0?[1-9]|[12][0-9]|3[01])(?!\d)"
-_NUMERIC_DATE = _MONTH_DAY.format(sep=r"[-/]")
-_DOTTED_DATE = _MONTH_DAY.format(sep=r"\.")
-_SUB_ANNUAL = re.compile(
-    r"(?:[前第]\s*)?[一二三四1-4]\s*季[度报]?|季度|季报|[上下]?半年|中期(?!间费用)|中报"
-    r"|(?:前\s*)?[0-9一二三四五六七八九十]{1,2}\s*个?月|月度|月报|月末|月初"
-    r"|(?<![a-z])(?:Q\s*[1-4]|H\s*[12])(?!\d)"
-    r"|(?<![a-z\d])(?:[1-4]\s*Q|[12]\s*H)(?![a-z])"
-    rf"|(?<!\d){_NUMERIC_DATE}"
-    # 1.23 也可能是金额或比率。点分日期需要年份、区间或明确的日历提示。
-    rf"|(?<!\d)(?:\d{{4}}\.{_DOTTED_DATE}|{_DOTTED_DATE}\s*[-~～—–至到]\s*{_DOTTED_DATE})"
-    rf"|(?:截至|截止至?)\s*{_DOTTED_DATE}|(?<!\d){_DOTTED_DATE}(?=\s*[日止])"
-    rf"|年\s*(?=0){_DOTTED_DATE}(?!\s*{HEADING_UNIT})",
-    re.IGNORECASE,
-)
-_WIDTH = str.maketrans("０１２３４５６７８９ＱｑＨｈ／－．", "0123456789QqHh/-.")
-
-
-def sub_annual_period(text: str) -> str | None:
-    """显式非年度期间。此类问句和声明均不可套用年度口径。"""
-    match = _SUB_ANNUAL.search(text.translate(_WIDTH))
-    return text[match.start():match.end()] if match else None
 
 
 def entity_codes(text: str) -> list[re.Match[str]]:

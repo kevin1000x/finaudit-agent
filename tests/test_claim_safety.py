@@ -230,3 +230,53 @@ def test_machine_readable_reason_agrees_with_report_on_field_gaps():
 def test_unit_boundaries_depend_on_context(fragment, expected):
     claim, = claims(fragment)
     assert claim["verdict"] == expected
+
+
+@pytest.mark.parametrize("span", [
+    "01/01-12/31", "1月1日至12月31日", "度（2023-01-01至2023-12-31）",
+    "度（2023.01.01—2023.12.31）", "1-12月",
+])
+def test_a_complete_calendar_year_is_a_period_not_an_amount(span):
+    _, reply = api.verify_endpoint({"text": "600519 2023 年" + span + "毛利率是多少？"})
+    assert reply["report"]["read_as"] == "QUESTION"
+    assert not reply["report"]["answer"]["refused"]
+    claim, = claims(span + "毛利率91.96%")
+    assert claim["stated_text"] == "91.96%"
+    assert claim["verdict"] == "CONSISTENT"
+
+
+@pytest.mark.parametrize("span", [
+    "度（2022-01-01至2022-12-31）", "度（2022-01-01至2023-12-31）", "1/1-12/30",
+    "07 / 01-12/31", "10.31 - 2023.12.31", "07/01-12/31", "7/1至12/31", "10.01-12.31", "4/01-2023/12/31", "10.31-2023.12.31",
+    "度 3QFY23", "度截至20230930", "度（2023/01/01—2023/12/31）一季度",
+])
+def test_full_date_support_does_not_override_another_date(span):
+    assert claims(span + "，毛利率91.96%")[-1]["verdict"] == "NOT_COVERED"
+
+
+def test_an_explicit_closing_date_can_identify_a_year_end_balance():
+    _, reply = api.verify_endpoint({"text": "600519 2023年12/31资产负债率是多少？"})
+    assert reply["report"]["read_as"] == "QUESTION"
+    assert not reply["report"]["answer"]["refused"]
+    assert claims("12/31资产负债率17.98%")[0]["verdict"] == "AMBIGUOUS_BASIS"
+
+
+@pytest.mark.parametrize("interval", [
+    "流动比率4-5倍", "净利率10-20%", "营运资金约1.5-2.3亿元", "流动比率4.1至4.7倍",
+])
+def test_quantity_ranges_are_not_nonannual_dates(interval):
+    first, second = claims(interval + "，毛利率91.96%")
+    assert first["verdict"] == "NOT_COVERED"
+    assert second["verdict"] == "CONSISTENT"
+
+
+@pytest.mark.parametrize("fragment", [
+    "毛利率2023年12.31%", "营运资金2023年12.31 亿元", "2023年毛利率1.01至12.31%",
+    "流动比率2023年12.31", "流动比率2023年 12.31", "营运资金2023年20230930元",
+    "营运资金2023年20230930.00元",
+])
+def test_annual_date_mask_does_not_swallow_declared_quantities(fragment):
+    _, body = api.verify_endpoint({"text": "600519 " + fragment})
+    assert body["report"]["read_as"] == "STATEMENT"
+    claim, = body["report"]["claims"]
+    assert claim["verdict"] == ("NOT_COVERED" if "至" in fragment else "INCONSISTENT")

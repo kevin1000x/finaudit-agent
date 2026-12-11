@@ -41,6 +41,7 @@ from enum import Enum
 from semantic_layer.explain import wrap
 
 from .answer import Answer, answer_question, refusal_reason, render_answer
+from .periods import mask_annual_dates
 from .qualifiers import PERIOD_WORDS, heading_basis, period_marker, separate_scope
 from .quantities import AMOUNT, HEADING_UNIT, SCALE, SPLIT_CURRENCY, UNIT_PATTERN
 from .intent import (
@@ -278,7 +279,7 @@ class VerifyReport:
 def _mask(text: str) -> str:
     """只遮掉意图解析认定的代码与年份，等宽替换以保留原文位置。"""
     # 不使用空格，符号和单位的可选间距不能跨越代码或年份。
-    chars = list(text)
+    chars = list(mask_annual_dates(text))
     for match in entity_codes(text):
         chars[match.start():match.end()] = "▧" * len(match.group())
     return _PERIOD.sub(lambda m: "▧" * len(m.group()), "".join(chars))

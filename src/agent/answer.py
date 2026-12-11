@@ -67,7 +67,8 @@ from semantic_layer.resolve import (
 )
 
 from .gate import GateRequest, execute, pre_execute
-from .intent import Intent, _mentions, parse_intent, sub_annual_period
+from .intent import Intent, _mentions, parse_intent
+from .periods import CLOSING_DATE, YEAR_SPAN, column_is_partial
 
 __all__ = [
     "REQUIRED_ANSWER_EVIDENCE",
@@ -172,15 +173,6 @@ def _row_key(row):
     return None
 
 
-# 先识别完整年度区间，再检查剩余的季度和月份，避免把 1 至 12 月误判成月报。
-_DATE_YEAR = r"(?:\d{4}[年./-])?"
-_YEAR_SPAN = re.compile(
-    rf"(?<!\d){_DATE_YEAR}0?1(?:[月./-]0?1日?|月)?[-~～—–至到]"
-    rf"{_DATE_YEAR}12(?:[月./-]31日?|月)(?!\d)"
-)
-_CLOSING_DATE = re.compile(r"(?<!\d)(?:\d{4}[年./-])?12[月./-]31日?(?!\d)")
-
-
 def _matches_location(field_name: str, where: dict, row: dict, year: int) -> bool:
     """年报页码之外，校验列头中明确标出的年度与已声明的单元格状态。"""
     page, column = where.get("page"), where.get("column_header")
@@ -199,8 +191,12 @@ def _matches_location(field_name: str, where: dict, row: dict, year: int) -> boo
     # 同比增长率的上期比较金额来自当年报表列示的上年列。
     prior = field_name.endswith("_prior_as_presented")
     expected = year - 1 if prior else year
+    # 同时看原文和合并空格的列头。保留「2023 3Q」的数字边界，也能核对「20 22年度」。
     header = "".join(column.split())
-    years = {int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", header)}
+    years = {
+        int(y) for text in (column, header)
+        for y in re.findall(r"(?<!\d)(\d{4})(?!\d)", text) if 1900 <= int(y) <= 2099
+    }
     if years and years != {expected}:
         return False
     if any(word in header for word in (("本期", "本年") if prior else ("上期", "上年"))):
@@ -208,11 +204,15 @@ def _matches_location(field_name: str, where: dict, row: dict, year: int) -> boo
     if field_name.startswith("bs."):
         if "期初" in header or "年初" in header:
             return False
-        rest = _CLOSING_DATE.sub("", header)
+        rest = CLOSING_DATE.sub("", header)
     else:
-        rest = _YEAR_SPAN.sub("", header)
+        rest = YEAR_SPAN.sub("", header)
     # 列头独立于金额。完整年度或期末日期去除后，残余的数字日期（含 09.30）不应取用。
-    return not sub_annual_period(rest) and not re.search(r"\d[./．／－-]\d", rest)
+    return (
+        not column_is_partial(rest)
+        and not re.search(r"\d[./．／－-]\d", rest)
+        and not re.search(r"\d\s+\d\s*[HhQqＨｈＱｑ]", column)
+    )
 
 
 class FixtureSource:

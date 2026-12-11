@@ -370,6 +370,7 @@ _ALLOWED_IMPORTS = frozenset(
         "semantic_layer.explain",
         ".answer",
         ".intent",
+        ".periods",  # 只依赖 re 与数量单位表，声明和问答共用年度识别。
         ".qualifiers",  # 只用登记定义和封闭公式树核对口径，不访问模型或网络。
         ".quantities",  # 仅依赖 re 和 decimal，问答及核查共用单位表。
     }
