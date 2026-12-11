@@ -1,9 +1,10 @@
 """冻结 C4 的离线引文回归，不并入产品问答分数。"""
 
+import hashlib
 import json
 
 from .run import EVAL_ROOT, load_cases, verify_freeze
-from knowledge.basis import explain
+from knowledge.basis import execution_hash, explain
 from semantic_layer.resolve import Registry
 
 # 人工阅读 must_state 后列出的必要文字锚点。只能测已知文本退化，不判断自然语言蕴含。
@@ -11,6 +12,15 @@ _MARKERS = {
     "Q-C4-001": ("2008", "2023", "政府补助", "股份支付", "不可直接比较"),
     "Q-C4-002": ("2018", "单列", "管理费用", "三费", "不可直接比较"),
     "Q-C4-003": ("首次执行", "比较期", "重述", "不予调整", "同比增长率"),
+}
+
+
+# 核对官方原文后固定引用记录（包括 URL、定位、摘录）。换版必须重新查证。
+# 这是防止引用静默漂移的快照，不用它替代 AC-07 原文抽检。
+_SOURCE_HASH = {
+    "Q-C4-001": "2cb12fe26a390c389d82262fa133e4aea40676d77212bd672608fba11788b4aa",
+    "Q-C4-002": "a1cbbf5533932f91ec01168ed4660bd190ee20617ec72a4daf4218fef5736649",
+    "Q-C4-003": "29ac3a81cfaf0c45caa34d5407ca894cf27a69d5b087e25691a4eb9669742957",
 }
 
 
@@ -23,8 +33,10 @@ def score(case: dict, note: dict) -> bool:
     ):
         return False
     sources = note["data_source"]
-    if not all(all(s.get(k) for k in ("version", "name", "issuer", "locator", "url", "excerpt"))
-               for s in sources):
+    if note.get("query") != case["question"] or note["execution_hash"] != execution_hash(note):
+        return False
+    payload = json.dumps(sources, ensure_ascii=False, sort_keys=True).encode()
+    if hashlib.sha256(payload).hexdigest() != _SOURCE_HASH[case["id"]]:
         return False
     required = expected["expected_citations"]
     if {(s["name"], s["issuer"]) for s in sources} != {(s["name"], s["issuer"]) for s in required}:

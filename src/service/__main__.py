@@ -34,7 +34,8 @@ class Demo(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _local(self):
-        host = f"127.0.0.1:{self.server.server_port}"
+        port = self.server.server_port
+        host = "127.0.0.1" if port == 80 else f"127.0.0.1:{port}"
         origin = self.headers.get("Origin")
         if self.headers.get("Host") != host or origin not in (None, "http://" + host):
             self._json(403, {"detail": "请使用终端显示的本机地址。"})
@@ -103,7 +104,15 @@ class Demo(BaseHTTPRequestHandler):
             return  # 浏览器关闭了页面
 
 
+def check_browser_token() -> None:
+    """浏览器请求头无法原样传输非 ASCII 令牌，启动时指出配置问题。"""
+    token = os.environ.get(api.TOKEN_ENV, "")
+    if not token.isascii() or not token.isprintable() or token != token.strip():
+        raise SystemExit(f"本机复核页的 {api.TOKEN_ENV} 须使用可打印 ASCII 字符，首尾不能有空格。")
+
+
 if __name__ == "__main__":
+    check_browser_token()
     port = int(os.environ.get("PORT", "8100"))
     with HTTPServer(("127.0.0.1", port), Demo) as server:
         print(f"http://127.0.0.1:{server.server_port}/", flush=True)

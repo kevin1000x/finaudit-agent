@@ -58,4 +58,21 @@ def test_c4_checks_versions_and_required_conclusions():
     case = next(c for c in load_cases(EVAL_ROOT / "frozen-01") if c["id"] == "Q-C4-001")
     note = rows[0]["note"]
     assert not score(case, dict(note, data_source=note["data_source"][1:]))
-    assert not score(case, dict(note, analysis="可直接比较"))
+    from knowledge.basis import execution_hash
+    changed = dict(note, analysis="可直接比较")
+    changed["execution_hash"] = execution_hash(changed)
+    assert not score(case, changed)
+
+
+def test_c4_detects_altered_evidence_even_after_rehash():
+    from eval.c4 import run, score
+    from eval.run import EVAL_ROOT, load_cases
+    from knowledge.basis import execution_hash
+
+    case = next(c for c in load_cases(EVAL_ROOT / "frozen-01") if c["id"] == "Q-C4-003")
+    note = run()[2]["note"]
+    assert not score(case, dict(note, execution_hash="0" * 64))
+    for key in ("url", "locator", "excerpt"):
+        changed = dict(note, data_source=[{**note["data_source"][0], key: "错误"}, note["data_source"][1]])
+        changed["execution_hash"] = execution_hash(changed)
+        assert not score(case, changed)

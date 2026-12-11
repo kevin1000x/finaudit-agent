@@ -33,7 +33,7 @@ class Wire:
 
 
 def request(path, payload=None, *, key="", host=HOST, origin="http://" + HOST,
-            content_type="application/json", wire=None):
+            content_type="application/json", wire=None, port=8100):
     from service.__main__ import Demo
 
     method = "GET" if payload is None else "POST"
@@ -45,7 +45,7 @@ def request(path, payload=None, *, key="", host=HOST, origin="http://" + HOST,
     )
     wire = wire or Wire(b"")
     wire.raw = head.encode() + raw
-    Demo(wire, ("127.0.0.1", 1234), SimpleNamespace(server_port=8100))
+    Demo(wire, ("127.0.0.1", 1234), SimpleNamespace(server_port=port))
     response = HTTPResponse(Wire(bytes(wire.sent)))
     response.begin()
     return response.status, response.headers, response.read()
@@ -110,3 +110,25 @@ def test_local_only_known_paths_and_same_origin():
     assert request("/../api.py")[0] == 404
     assert request("/verify/stream", {"text": QUESTION}, origin="https://other.example")[0] == 403
     assert request("/verify/stream", {"text": QUESTION}, content_type="text/plain")[0] == 415
+
+
+def test_pasted_text_is_not_truncated_before_server_validation():
+    html = request("/")[2]
+    assert b"maxlength" not in html.lower()
+    assert request("/verify/stream", {"text": "x" * 8000 + "第二条声明"})[0] == 400
+
+
+def test_default_http_port_accepts_browser_canonical_authority():
+    assert request("/", host="127.0.0.1", origin="http://127.0.0.1", port=80)[0] == 200
+    assert request("/", host="127.0.0.1", origin="http://127.0.0.1")[0] == 403
+
+
+def test_demo_refuses_unusable_header_tokens(monkeypatch):
+    import service.__main__ as demo
+
+    for value in ("中文", " key", "line\nbreak", "\t"):
+        monkeypatch.setenv(api.TOKEN_ENV, value)
+        with pytest.raises(SystemExit, match="ASCII"):
+            demo.check_browser_token()
+    monkeypatch.setenv(api.TOKEN_ENV, "valid-key")
+    assert demo.check_browser_token() is None

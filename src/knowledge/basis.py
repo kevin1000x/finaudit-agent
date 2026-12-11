@@ -95,5 +95,10 @@ def explain(query: str, registry: Registry | None = None) -> dict:
     note = dict(query=query, metric_id=mid, metric_definition_version=definition.version,
                 metric_fingerprint=fingerprint(definition.path), analysis=_ANALYSIS[mid],
                 data_source=sources)
-    payload = json.dumps(note, sort_keys=True, ensure_ascii=False).encode()
-    return dict(note, execution_hash=hashlib.sha256(payload).hexdigest())
+    return dict(note, execution_hash=execution_hash(note))
+
+
+def execution_hash(note: dict) -> str:
+    body = {key: value for key, value in note.items() if key != "execution_hash"}
+    payload = json.dumps(body, sort_keys=True, ensure_ascii=False).encode()
+    return hashlib.sha256(payload).hexdigest()
