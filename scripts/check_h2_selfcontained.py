@@ -68,6 +68,7 @@ from agent.answer import (  # noqa: E402
     _A_WHERE as H_WHERE,
     _A_WHERE_REFUSED as H_WHERE_REFUSED,
     _A_WHY_HIT as H_WHY_HIT,
+    _shown,
 )
 
 #: 拒答理由的措辞 → 该页属于哪一类。**顺序有意义**，先匹配到的算。
@@ -152,6 +153,24 @@ def _has_value(section: str | None) -> bool:
     return False
 
 
+# G1 取值是独立的末尾一项。折行可能把「（缺失…）」拆开，金额则保留完整数字。
+_SHOWN_MARKERS = tuple(_shown(value) for value in (None, "", True, False))
+_AMOUNT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
+
+
+def _all_inputs_have_values(section: str) -> bool:
+    """逐项看字段后的值，排除另起一行的页码、列头和空格说明。"""
+    for item in section.removeprefix("·").split("\n·"):
+        field = item.partition("\n年报第")[0].strip()
+        match = re.search(r"\s(\S+|（[^）]+）)$", field)
+        if not match:
+            return False
+        value = match[1].replace("\n", "")
+        if not _AMOUNT.fullmatch(value) and value not in _SHOWN_MARKERS:
+            return False
+    return True
+
+
 def classify(body: str) -> str:
     if _section(body, H_ANSWER) is not None:
         return "answered"
@@ -172,8 +191,8 @@ def check_one(tag: str, body: str) -> list[str]:
         inputs = _section(body, H_INPUTS)
         if inputs is None:
             gaps.append("作答页缺「" + H_INPUTS + "」（D-038 G1）")
-        elif not _has_value(inputs):
-            gaps.append("「" + H_INPUTS + "」只有字段名、没有取值 —— 读者仍然只能选择信或不信")
+        elif not _all_inputs_have_values(inputs):
+            gaps.append("「" + H_INPUTS + "」至少一项只有字段名、没有取值（D-038 G1）")
     elif kind == "rule_hit":
         why = _section(body, H_WHY_HIT)
         if not _has_value(why):
