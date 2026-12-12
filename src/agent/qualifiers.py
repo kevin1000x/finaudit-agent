@@ -6,7 +6,7 @@ import re
 
 from extractor.formula import BinOp, Ref, parse_formula
 from semantic_layer.definition import MetricDefinition
-from .quantities import currency_heading, foreign_currency, ratio_heading
+from .quantities import currency_heading, currency_note, ratio_heading
 
 
 # 相对时间可能与年报年份同时出现。「2023 年报披露的上年」不可取 2023 年本期列。
@@ -63,14 +63,15 @@ _NAME_NOTE = re.compile(rf"{_LETTER}{{2,}}")
 _PROMPT = re.compile(r"^(?:请问|请|帮我|查询|核对|核查|分析|关于|年)+")
 _DISCLOSURE = re.compile(
     r"(?:本年末|本期末|期末|年末|本年度|本年|本期|报告期末|本报告期末)(?:实际)?(?:余额|数|值)?"
-    r"|合并(?:财务)?报表数据|年报披露|归母|综合"
+    r"|合并(?:财务)?报表数据|归母|综合|按合并口径|合并数"
+    r"|(?:详见)?(?:(?:19|20)\d{2})?(?:年报|年度报告)(?:披露|数据)?"
 )
 _ANNUAL_NOTES = {
     "合并", "合并口径", "合并报表", "合并财务报表", "合并报表口径", "合并口径下",
     "年报", "本次年度报告", "报告期末", "本报告期", "本报告期末", "年末", "本年末",
     "报告期", "报告期内", "本年度", "本年", "本期", "当期", "本期数", "期末", "全年",
     "本公司", "该公司", "公司", "无变动", "合并范围变动后", "没有明显变化",
-    "约数", "四舍五入",
+    "约数", "四舍五入", "约",
 }
 
 
@@ -83,7 +84,7 @@ def is_basis_note(part: str, registry) -> bool:
     """只有完整括注与已知限定一致时才跳过主体核对。"""
     return (
         is_display_note(part) or part in registry.by_alias or currency_heading(part) or ratio_heading(part)
-        or foreign_currency(f"（{part}）") is not None
+        or currency_note(part)
         or (part.endswith("汇率稳定") and currency_heading(part.removesuffix("汇率稳定")))
         or ("分母" in part and part != "分母" and heading_basis(part, registry) == part)
     )
@@ -111,12 +112,16 @@ def source_name_conflict(text, code, names, alias, registry) -> str | None:
         name = _PROMPT.sub("", name)
         if name and name not in {"股票代码", "证券代码", "代码", "公司", "本公司", "该公司", alias} and name not in names:
             return name
+    code_in_note = re.compile(
+        rf"(?<!\d)(?:(?:SH|SZ|BJ)\.?)?{re.escape(code)}(?:\.(?:SH|SZ|BJ))?(?!\d)", re.I,
+    )
     for note in annotation_parts(text):
         part = "".join(note.split())
         if is_basis_note(part, registry) or period_marker(part) or "分母" in part:
             continue
         part = re.sub(r"(?:19|20)\d{2}年度?", "", part)
-        for label in re.split(r"[:：]", part):
+        part = code_in_note.sub("", part)
+        for label in re.split(r"[:：=＝/／]", part):
             if label in {
                 "公司名称", "证券简称", "股票简称", "公司简称", "证券代码", "股票代码", "代码",
                 "上海", "深圳", "北京", "单位", "币种", "金额单位", "比例单位",

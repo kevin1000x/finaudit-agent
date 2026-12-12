@@ -61,13 +61,18 @@ _VALUE_END = re.compile(r"\s*(?:[.．。！？?!]\s*)?$")
 
 def _ends_quantity(text: str, end: int) -> bool:
     """仅越过完整的数值说明。公司括注、交易所后缀或后置年度仍可标明代码。"""
-    if suffix := _VALUE_SUFFIX.match(text, end):
-        end = suffix.end()
-    while note := _VALUE_NOTE.match(text, end):
-        parts = re.split(r"[,，、]", "".join(note[1].split()))
-        if any(part in {"公司", "本公司", "该公司"} or not is_display_note(part) for part in parts):
-            return False
-        end = note.end()
+    while True:
+        if suffix := _VALUE_SUFFIX.match(text, end):
+            end = suffix.end()
+        elif note := _VALUE_NOTE.match(text, end):
+            parts = re.split(r"[,，、]", "".join(note[1].split()))
+            if any(part in {"公司", "本公司", "该公司"} or not (
+                is_display_note(part) or currency_heading(part) or ratio_heading(part)
+            ) for part in parts):
+                return False
+            end = note.end()
+        else:
+            break
     return bool(_VALUE_END.match(text, end))
 
 
@@ -107,8 +112,12 @@ def quantity_tail(text: str, registry) -> str | None:
 def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
     """排除金额、百分数及小数的六位数字，保留股票代码及其在原文中的位置。"""
     matches = []
+    previous_end = 0
     for match in _ENTITY.finditer(text):
         start, end = match.span()
+        # 指标与待核数值之间不允许跨越另一组六位数。逐段找标签，避免反复扫描整行。
+        before = text[previous_end:start]
+        previous_end = end
         if ratio_prefix(text, start):
             continue
         # 小数、千分位与币种标记。逗号也可能分隔两家公司，不能一律排除。
@@ -124,12 +133,12 @@ def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
             continue
         if _QUANTITY.match(text, end):
             continue
-        if start and not text[:start].rstrip().endswith(("代码", "代号")) and parenthetical_unit(text, end):
-            if registry is None or _before_number(text[:start], registry)[0]:
+        if start and not before.rstrip().endswith(("代码", "代号")) and parenthetical_unit(text, end):
+            if registry is None or _before_number(before, registry)[0]:
                 continue
         # 不吞「毛利率（%）600519 2023年」或「…600519与600309」等后置代码。
         if registry is not None and _ends_quantity(text, end):
-            key, labelled = _before_number(text[:start], registry)
+            key, labelled = _before_number(before, registry)
             kind = _column_kind(key)
             if (labelled or (kind == "amount" and amount_labels(text))
                     or (kind == "ratio" and ratio_labels(text))):

@@ -125,7 +125,7 @@ def test_explicit_quantity_does_not_switch_the_next_claim_to_another_company(tex
 
 
 @pytest.mark.parametrize("tail", [
-    "（四舍五入）", "（合并）", "(本期)", "整", ".", "．", "整（合并口径）",
+    "（人民币）", "（约）", "（合并）左右", "（合并）整", "（四舍五入）", "（合并）", "(本期)", "整", ".", "．", "整（合并口径）",
     "（合并）（四舍五入）", "（本期，四舍五入）", " ( 四舍五入 ) .",
 ])
 def test_display_notes_do_not_turn_a_value_into_a_company_for_the_next_claim(tail):

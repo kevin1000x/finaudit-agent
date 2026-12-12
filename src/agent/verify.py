@@ -910,7 +910,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
                 known = {name for name, code in names.items() if code == own_e and natures.get(name) == "real"}
                 if known:
                     alias, _ = _match_alias(registry, seg)
-                    if unknown := source_name_conflict(seg, own_e, known, alias, registry):
+                    if unknown := source_name_conflict(seg, own_e, known.union(ctx_names), alias, registry):
                         下一主体 = _Blocked(f"前文的「{unknown}」与登记主体无法核对，请重新写明公司")
         elif 生主体:
             下一主体 = _Blocked(

@@ -799,6 +799,17 @@ def answer_question(
         names = getattr(source, "entity_names", {})
         source = source.at(intent.entity, intent.period)
         base["data_source"] = source.batch_id
+        # 合表只负责找代码。文件甲登记的名字不能借文件乙同码的行核查。
+        if isinstance(source, FixtureSource) and source.found and any(
+            source.entity_names.get(name) != intent.entity for _, name in _mentions(intent.question, names)
+        ):
+            base["data_source"] = f"名称与取数来源冲突：{source.fixture_id}@{source.sha256[:12]}"
+            return _refused(
+                intent, digest,
+                Refusal(RefusalCode.UNAVAILABLE, "公司名与所选数据源的主体标注冲突，无法核对。",
+                        metric_id=intent.metric_id, source="answer:数据源冲突"),
+                dict(base), "not_reached",
+            )
         if isinstance(source, FixtureSource) and source.found and source.is_real:
             unknown = source_name_conflict(
                 intent.question, intent.entity, source.entity_names, intent.matched_alias, registry,
@@ -813,17 +824,6 @@ def answer_question(
                     ),
                     dict(base), "not_reached",
                 )
-        # 合表只负责找代码。文件甲登记的名字不能借文件乙同码的行核查。
-        if isinstance(source, FixtureSource) and source.found and any(
-            source.entity_names.get(name) != intent.entity for _, name in _mentions(intent.question, names)
-        ):
-            base["data_source"] = f"名称与取数来源冲突：{source.fixture_id}@{source.sha256[:12]}"
-            return _refused(
-                intent, digest,
-                Refusal(RefusalCode.UNAVAILABLE, "公司名与所选数据源的主体标注冲突，无法核对。",
-                        metric_id=intent.metric_id, source="answer:数据源冲突"),
-                dict(base), "not_reached",
-            )
 
     # 🔴 **走 `registry.resolve()`，不是 `definitions.get()`。**
     # 只有 `resolve()` 会跑 `validate_definition`（9 条 Requirement）并在不合规时

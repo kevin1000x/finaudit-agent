@@ -209,6 +209,11 @@ def declares_yuan(text: str) -> bool:
     return bool(_RMB.search("".join(text.split())))
 
 
+def currency_note(text: str) -> bool:
+    """完整的计价说明，不能容纳提到外币的其他内容。"""
+    return bool(re.fullmatch(_CURRENCY_NOTE, f"（{text}）", re.IGNORECASE))
+
+
 def foreign_currency(text: str, *, heading: bool = False) -> str | None:
     compact = "".join(text.split())
     match = _TAG.search(compact)
