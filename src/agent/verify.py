@@ -44,9 +44,9 @@ from .answer import Answer, answer_question, refusal_reason, render_answer
 from .periods import mask_annual_dates
 from .qualifiers import PERIOD_WORDS, heading_basis, period_marker, separate_scope
 from .quantities import (
-    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, SCALE, UNIT_PATTERN,
-    AmountHeading, amount_labels, compound_amount, currency_heading, foreign_currency,
-    join_currency_lines, normalize_unit,
+    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, UNIT_PATTERN,
+    UnitHeading, amount_labels, comparison_text, compound_amount, compound_ratio, currency_heading, foreign_currency,
+    join_currency_lines, normalize_unit, ratio_heading, ratio_labels, ratio_prefix,
 )
 from .intent import (
     _AMBIGUOUS_PREFIX,
@@ -163,7 +163,7 @@ def _compatible_unit(metric_id: str, unit: str | None) -> bool:
         return unit == "天"
     if unit == "次":
         return metric_id == "total_asset_turnover"
-    return unit in {"%", "％", "‰", "倍"}
+    return unit in RATIOS
 
 
 #: 🔴 **这两个单位说的是「差」，不是「水平」。**
@@ -322,11 +322,11 @@ def numbers_in(text: str, registry=None) -> list:
     return [m for m in _NUMBER.finditer(masked)]
 
 
-def _as_stated(m, *, unit_override=None):
+def _as_stated(m, *, unit_override=None, prefix_sign="", original=None):
     raw = m.group(1)
     unit = unit_override or (normalize_unit(m.group(2)) if m.group(2) else None)
     try:
-        base = Decimal(raw.translate(_NUMERIC_TRANSLATION))
+        base = Decimal((prefix_sign + raw).translate(_NUMERIC_TRANSLATION))
     except InvalidOperation:  # pragma: no cover - 正则已经保证它是个数
         return None
     # 不支持的单位在判定之前拒绝，不将未换算的数拿去比较。
@@ -337,11 +337,57 @@ def _as_stated(m, *, unit_override=None):
     with localcontext() as ctx:
         ctx.prec = max(ctx.prec, len(raw) + 10)
         return StatedValue(
-            text=m.group(0).strip(),
+            text=original or m.group(0).strip(),
             unit=unit,
             value=base * scale,
             tolerance=ulp * scale / 2,
         )
+
+
+def _apply_units(stated, number, seg, qualified, heading: UnitHeading, metric_id: str):
+    """单位只影响声明及其容差。交给取数层的指标、字段和年度均已确定。"""
+    monetary = metric_id in AMOUNT_METRICS
+    labels = amount_labels(seg)
+    ratios = ratio_labels(seg)
+    inherited = ()
+    if monetary:
+        labels += heading.units
+        inherited = tuple(u for u in (heading.currency, *heading.units) if u)
+    elif _compatible_unit(metric_id, "%"):
+        ratios += heading.ratios
+        inherited = heading.ratios
+
+    if compound_ratio(seg) or (monetary and (heading.compound or compound_amount(seg))):
+        return stated, True, inherited
+
+    prefix = ratio_prefix(qualified, number.start())
+    if prefix:
+        # 「百分之91.96%」重复声明倍率。「负百分之-91.96」有两个符号。
+        if prefix.conflict or stated.unit or (prefix.sign and number[1][0] in "-−－负+"):
+            return stated, True, inherited
+        ratios += (prefix.symbol,)
+
+    if labels and ratios:
+        return stated, True, inherited
+    if labels:
+        units = labels + ((stated.unit,) if stated.unit not in (None, "人民币") else ())
+        conflict = not monetary or len({AMOUNT.get(unit) for unit in units}) != 1
+        if not conflict and stated.unit in (None, "人民币"):
+            stated = _as_stated(number, unit_override=labels[0])
+        return stated, conflict, inherited
+    if ratios:
+        units = ratios + ((stated.unit,) if stated.unit else ())
+        conflict = (
+            not _compatible_unit(metric_id, "%") or any(unit not in RATIOS for unit in units)
+            or len({RATIOS[unit] for unit in units}) != 1
+        )
+        if not conflict and stated.unit is None:
+            stated = _as_stated(
+                number, unit_override=ratios[0], prefix_sign=prefix.sign if prefix else "",
+                original=qualified[prefix.start:number.end()].strip() if prefix else None,
+            )
+        return stated, conflict, inherited
+    return stated, False, inherited
 
 
 def stated_value(text: str):
@@ -363,7 +409,7 @@ def _says_change(seg: str, alias) -> str | None:
     把它读成变动就把一个本来能核的声明拒掉了。
     ⇒ 先把命中的别名从句子里挖掉，再看剩下的部分。
     """
-    剩下 = "".join(seg.split())
+    剩下 = comparison_text(seg)
     if alias:
         剩下 = 剩下.replace("".join(str(alias).split()), "")
     for 词 in _DELTA_WORDS:
@@ -376,14 +422,14 @@ def _says_change(seg: str, alias) -> str | None:
 # PDF 换行可能恰好落在数与单位、范围或比较限定词之间。
 _CONTINUATION = re.compile(
     r"(?<=\d)\n(?=" + HEADING_UNIT + r")"
-    r"|(?<=[\d%％‰元万亿天倍次币])\n(?=[~～至到]\s*[-−－负+\d.])"
-    r"|(?<=[~～至到])\n(?=[-−－负+\d.])",
+    r"|(?<=[\d%％‰‱成元万亿天倍次币])\n(?=[~～至到]\s*(?:[百千万]分之)?[-−－负+\d.])"
+    r"|(?<=[~～至到])\n(?=(?:[百千万]分之)?[-−－负+\d.])",
     re.IGNORECASE,
 )
 # 断行可在连接词任意一侧。下一行以代码或年份开头时，短横线可能是列表符号。
 _WRAPPED_RANGE = re.compile(
-    r"(?<=[\d%％‰元万亿天倍次币])\s*(?:以\s*(?=[上下内外])|"
-    r"(?:[-－−–—]{1,2}|[和与])\s*(?=(?:[-−－负+] ?)?"
+    r"(?<=[\d%％‰‱成元万亿天倍次币])\s*(?:以\s*(?=[上下内外])|"
+    r"(?:[-－−–—]{1,2}|[和与])\s*(?=(?:[百千万]分之)?(?:[-−－负+] ?)?"
     r"(?!(?:19|20|１９|２０)\d{2} ?(?:年|[QＱ] ?[1-4１-４]|[HＨ] ?[12１２]|"
     r"(?:[-－./．／] ?\d{1,2} ?){2}(?!\d)))"
     # 600309.SH 是代码。点后接数字才是小数，明示单位的六位数或八位数仍作区间端点。
@@ -520,10 +566,9 @@ def _subject_written(seg: str, registry) -> str | None:
     suffix = re.sub(r"[^（）()]", " ", seg[:锚]) + seg[锚 + len(说法):]
     for note in _annotations(suffix):
         part = "".join(note.split())
-        if not part or currency_heading(part) or part in {
+        if not part or currency_heading(part) or ratio_heading(part) or part in {
             "合并口径", "合并报表", "合并财务报表", "合并报表口径", "合并口径下",
             "年报", "本次年度报告", "报告期末", "本报告期", "本报告期末", "年末", "本年末", "无变动",
-            "单位：%", "单位:%", "单位：％",
         }:
             continue
         if "分母" in part and heading_basis(part, registry) == part and part != "分母":
@@ -657,7 +702,7 @@ def _judge(
         )
     if "分别" in seg and "," in stated.text:
         return Verdict.NOT_COVERED, "无法区分并列数值与千分位分组，请将每个金额写为单独的声明。"
-    if _NON_EQUALITY.search("".join(_mask(seg).split())):
+    if _NON_EQUALITY.search(comparison_text(_mask(seg))):
         return (
             Verdict.NOT_COVERED,
             "这里只核查单个等值声明。请确认比较关系或括号内金额的正负号，写成明确的数值。",
@@ -681,7 +726,7 @@ def _judge(
     if currency:
         unit_warning = f"声明中的单位「{currency}」涉及外币，无法与人民币直接换算，未作数值比较。"
     elif unit_conflict:
-        unit_warning = "金额单位与指标或其他单位标注冲突，未作数值比较。"
+        unit_warning = "声明单位与指标或其他单位标注冲突，未作数值比较。"
     elif not _compatible_unit(answer.metric_id or "", stated.unit):
         unit_warning = f"声明中的单位「{stated.unit}」与指标不匹配或无法换算，未作数值比较。"
 
@@ -819,15 +864,15 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     # 独立标题的限定也约束下一条写全公司和年份的声明。公司和年份始终单独判断。
     口径限定 = []
     期间限定 = []
-    amount_heading = AmountHeading()
+    heading = UnitHeading()
     #: 已经打出去几次问。见 `MAX_CHECKABLE_CLAIMS` 的注释。
     问过 = 0
 
     for seg in segments:
         # 只有金额指标后的六位整数需要把标题带回题面，保证断句与问答按同一规则识别代码。
         unit_prefix = ""
-        if amount_heading.units and amount_tail(seg, registry):
-            unit_prefix = f"（金额单位：{amount_heading.units[0]}）"
+        if heading.units and amount_tail(seg, registry):
+            unit_prefix = f"（金额单位：{heading.units[0]}）"
         qualified = unit_prefix + seg
         找到 = numbers_in(qualified, registry)
         stated = _as_stated(找到[0]) if 找到 else None
@@ -850,7 +895,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             # 纯限定短语不构成新主体。有任何额外文字时保留主体边界检查。
             生主体 = None
 
-        if stated is None and currency_heading(seg):
+        if stated is None and (currency_heading(seg) or ratio_heading(seg)):
             生主体 = None
 
         if 范围:
@@ -886,8 +931,8 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         else:
             下一期间 = ctx_period
 
-        amount_heading.advance(seg, own_e, own_p, heading=stated is None)
-        amount_heading.bind(下一主体, 下一期间)
+        heading.advance(seg, own_e, own_p, heading=stated is None)
+        heading.bind(下一主体, 下一期间)
         if stated is None:
             口径限定.extend(word for word in (范围, 分母) if word)
             期间限定.extend(word for word in (相对, 非年度) if word)
@@ -960,24 +1005,12 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         for 限定 in dict.fromkeys(口径限定 + 期间限定):
             前缀 += "（" + 限定 + "）"
             承.append("前文限定「" + 限定 + "」")
-        asked = 前缀 + (qualified if amount_heading.units else seg)
+        asked = 前缀 + (qualified if heading.units else seg)
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
-        # 倍率同时适用于声明值和末位容差，不改变原始报表字段或公式取数。
-        labels = amount_labels(seg)
-        monetary = answer.metric_id in AMOUNT_METRICS
-        if monetary:
-            labels += amount_heading.units
-            for label in (amount_heading.currency, *amount_heading.units):
-                if label:
-                    承.append("前文限定「" + label + "」")
-        unit_conflict = monetary and (amount_heading.compound or compound_amount(seg) or bool(unit_prefix and not labels))
-        if labels and not unit_conflict:
-            specified = {AMOUNT[label] for label in labels}
-            if stated.unit not in (None, "人民币"):
-                specified.add(SCALE.get(stated.unit))
-            unit_conflict = not monetary or len(specified) > 1 or not _compatible_unit(answer.metric_id, stated.unit)
-            if not unit_conflict and stated.unit in (None, "人民币"):
-                stated = _as_stated(找到[0], unit_override=labels[0])
+        stated, unit_conflict, inherited_units = _apply_units(
+            stated, 找到[0], seg, qualified, heading, answer.metric_id or "",
+        )
+        承.extend("前文限定「" + unit + "」" for unit in inherited_units)
         inherited = "、".join(承) + " 承自前一句" if 承 else None
         问过 += 1
 
@@ -990,7 +1023,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         期间限定.clear()
         ctx_entity, ctx_period = 下一主体, 下一期间
 
-        verdict, reason = _judge(answer, stated, registry, seg, extra, amount_heading.currency, unit_conflict)
+        verdict, reason = _judge(answer, stated, registry, seg, extra, heading.currency, unit_conflict)
         reason = "".join(没承) + reason
         claims.append(
             Claim(

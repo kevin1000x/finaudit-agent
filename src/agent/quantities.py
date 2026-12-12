@@ -16,10 +16,13 @@ AMOUNT = {
 for _unit, _scale in tuple(AMOUNT.items()):
     AMOUNT[_unit + "人民币"] = AMOUNT["人民币" + _unit] = _scale
 AMOUNT["人民币"] = Decimal(1)
-SCALE = {
-    **AMOUNT,
-    None: Decimal(1), "天": Decimal(1), "次": Decimal(1), "倍": Decimal(1),
+RATIOS = {
     "%": Decimal("0.01"), "％": Decimal("0.01"), "‰": Decimal("0.001"),
+    "‱": Decimal("0.0001"), "成": Decimal("0.1"), "倍": Decimal(1),
+}
+SCALE = {
+    **AMOUNT, **RATIOS,
+    None: Decimal(1), "天": Decimal(1), "次": Decimal(1),
     "个百分点": Decimal("0.01"), "百分点": Decimal("0.01"),
 }
 # 只用于拒绝未经换算的数，不据此选汇率或改算指标。
@@ -42,7 +45,10 @@ def _spaced(name: str) -> str:
 _FX = "(?:" + "|".join(map(_spaced, _CURRENCIES)) + ")"
 _MULTIPLE = r"(?:百万|[千万亿])?"
 _FX_UNIT = r"(?:(?:百万|[千万亿])\s*)?" + _FX
-_OTHER = ["股", "万股", "亿股", "基点", "bps", "bp", "元/股", "吨", "万吨", "人", "万人"]
+_OTHER = [
+    "股", "万股", "亿股", "基点", "bps", "bp", "pct", "元/股", "吨", "万吨", "人", "万人",
+    "折", "成半", "成多", "个点",
+]
 _UNITS = sorted([u for u in SCALE if u] + _OTHER, key=len, reverse=True)
 # 「600309 万华化学」与「600519 股票」中的数字仍为代码。
 UNIT_END = r"(?=[^一-鿿]|以[上下内外]|左右|上下|附近|不等|之间|整|$)"
@@ -56,7 +62,11 @@ def _pattern(*, heading: bool) -> str:
         token = re.escape(unit)
         if unit in AMOUNT:
             token = r"\s*".join(unit).replace(r"人\s*民\s*币", r"(?:人\s*民\s*币|CNY|RMB)")
-        if heading and unit in {"亿", "万", "股", "天", "人", "元", "次", "倍"}:
+        elif unit in {"pct", "bp", "bps"}:
+            token = _spaced(unit.upper())
+        elif unit in {"个百分点", "百分点", "基点", "个点", "成半", "成多"}:
+            token = r"\s*".join(unit)
+        if unit in {"成", "折"} or (heading and unit in {"亿", "万", "股", "天", "人", "元", "次", "倍"}):
             token += UNIT_END
         alternatives.append(token)
     return "(?:" + "|".join(alternatives) + ")"
@@ -127,6 +137,62 @@ def amount_labels(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(m[1] for m in _SCALE_LABEL.finditer(compact)))
 
 
+# 比例标题与口语前缀分开。标题能作用于同一列，前缀只作用于紧跟的一个数。
+_RATE = r"(?:[%％‰‱倍]|百分比|百分数|千分比|万分比|个百分点|百分点|基点|pct|bps?)"
+_RATE_HEAD = r"(?:(?:比例)?单位[:：为是=]?)"
+_RATE_ONLY = re.compile(rf"[（(]?{_RATE_HEAD}?({_RATE})[）)]?", re.I)
+_RATE_LABEL = re.compile(rf"(?:[（(]{_RATE_HEAD}?|{_RATE_HEAD})({_RATE})", re.I)
+_RATE_PREFIX = re.compile(r"([-−－–负+](?:\s*的)?\s*)?([百千万])\s*分\s*之\s*$")
+_RATE_CHANGE = re.compile(rf"[（(]{_RATE_HEAD}?{_RATE}[）)]|[百千万]分之", re.I)
+_RATE_CONFLICT = re.compile(
+    r"[\d.．](?:[%％‰‱]|成|倍)(?:[%％‰‱元倍]|万元|亿元)"
+    r"|(?:[%％‰‱][、/／或]|[、/／或][%％‰‱])"
+)
+_SYMBOLS = {"百分比": "%", "百分数": "%", "千分比": "‰", "万分比": "‱"}
+
+
+def ratio_heading(text: str) -> bool:
+    return bool(_RATE_ONLY.fullmatch("".join(text.split())))
+
+
+def ratio_labels(text: str) -> tuple[str, ...]:
+    compact = "".join(text.split())
+    only = _RATE_ONLY.fullmatch(compact)
+    labels = [only] if only else _RATE_LABEL.finditer(compact)
+    return tuple(dict.fromkeys(_SYMBOLS.get(m[1], m[1]) for m in labels))
+
+
+def comparison_text(text: str) -> str:
+    """把「变动百分之…」等还原到现有的变动、阈值检查，只在检查副本中移除单位。"""
+    return _RATE_CHANGE.sub("", "".join(text.split()))
+
+
+def compound_ratio(text: str) -> bool:
+    return bool(_RATE_CONFLICT.search("".join(text.split())))
+
+
+@dataclass(frozen=True)
+class RatioPrefix:
+    start: int
+    symbol: str
+    sign: str
+    conflict: bool
+
+
+def ratio_prefix(text: str, at: int) -> RatioPrefix | None:
+    """匹配数值的直接前缀，保留「负百分之」等完整原文的位置。"""
+    left = max(0, at - 32)
+    before = text[left:at].translate({0x200B: 32, 0x200D: 32, 0x2060: 32})
+    match = _RATE_PREFIX.search(before)
+    if not match:
+        return None
+    sign = match[1][0] if match[1] else ""
+    symbol = {"百": "%", "千": "‰", "万": "‱"}[match[2]]
+    prior = "".join(before[:match.start()].split())
+    conflict = bool(re.search(r"(?:[十百千万亿]|分之|[−－–负+%-])$", prior))
+    return RatioPrefix(left + match.start(), symbol, "-" if sign == "–" else sign, conflict)
+
+
 def compound_amount(text: str) -> bool:
     """未建模的复合倍率或分母，不能用单位前缀核查。"""
     return bool(_COMPOUND.search(normalize_unit(text)))
@@ -150,11 +216,12 @@ def foreign_currency(text: str, *, heading: bool = False) -> str | None:
 
 
 @dataclass
-class AmountHeading:
-    """同一主体、年度的金额标题。币种与倍率各自继承，只用于比较。"""
+class UnitHeading:
+    """同一主体、年度的单位标题。金额和比例分别继承，只用于比较。"""
 
     currency: str | None = None
     units: tuple[str, ...] = ()
+    ratios: tuple[str, ...] = ()
     compound: bool = False
     entity: str | None = None
     period: int | None = None
@@ -165,11 +232,13 @@ class AmountHeading:
             (self.entity is not None and isinstance(entity, str) and entity != self.entity)
             or (self.period is not None and isinstance(period, int) and period != self.period)
         ):
-            self.currency, self.units, self.compound = None, (), False
+            self.currency, self.units, self.ratios, self.compound = None, (), (), False
             self.entity = self.period = None
         if self.currency and declares_yuan(text):
             self.currency = None
         if heading:
+            if ratio_heading(text):
+                self.ratios = ratio_labels(text)
             if currency := foreign_currency(text, heading=True):
                 self.currency = currency
             units = amount_labels(text)
@@ -178,7 +247,7 @@ class AmountHeading:
                 self.units, self.compound = units, compound
 
     def bind(self, entity, period) -> None:
-        if self.currency or self.units or self.compound:
+        if self.currency or self.units or self.ratios or self.compound:
             if isinstance(entity, str):
                 self.entity = entity
             if isinstance(period, int):
@@ -187,7 +256,8 @@ class AmountHeading:
 
 # 只在单位已经开始或有明确币种时拼接，避免把「万华化学」等公司标题吸入前一条。
 _SUFFIX_BREAK = re.compile(
-    rf"(?<=[万亿元])\n(?=(?:{_FX}|人民币|元){UNIT_END})"
+    rf"(?<=\d)\n(?=[（(]\s*{_RATE_HEAD}?\s*{_RATE}\s*[）)](?:$|[。；;，]))"
+    rf"|(?<=[万亿元])\n(?=(?:{_FX}|人民币|元){UNIT_END})"
     rf"|(?<=[\d万亿元])\n(?={_CURRENCY_NOTE})"
     rf"|(?<=\d)\n(?=[（(](?:{_LABEL})?{_YUAN_SCALE}[）)](?:$|[。；;，]))", re.IGNORECASE,
 )
