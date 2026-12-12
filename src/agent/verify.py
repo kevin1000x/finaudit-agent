@@ -148,6 +148,8 @@ _NUMERIC_TRANSLATION = str.maketrans({"−": "-", "－": "-", "负": "-", "．":
 _NON_EQUALITY = re.compile(
     r"[<>＜＞≥≤≠≧≦]|!\s*=|超过|超出|高于|低于|多于|少于|大于|小于|至少|至多|"
     r"不及|不足|不到|不满|不超|不等于|不为|不是|并非|未达|以上|以下|以内|以外|"
+    r"高出|低过|[较比](?:同行业?|行业|同业|预算|预期)(?:平均)?(?:水平|值)?[高低多少]|"
+    r"[上下]限|[%％‰]多|(?:超|破|不止|最[多少]|接近|逼近)(?=[-−－负+]?[\d.．])|"
     r"突破|逾|[（(]\s*[-−－负+]?\s*[\d.．]|[\d%％‰元万亿天]\s*(?:至|到|[~～])"
 )
 
@@ -207,6 +209,14 @@ _DELTA_WORDS = (
     "上涨",
     "降至",
     "增至",
+)
+
+# 「合并范围变动后」没有在声明变动数。「变动」等仅在直接修饰数值时生效。
+# 这些词不加入 _DELTA_WORDS，后者还用于判断能否沿用前一句主体。
+_CHANGE_AT_VALUE = re.compile(
+    r"(?<![无未])(?:变[动化](?:幅度|率|额|量)?|[涨跌增降]幅|增速|回升|[上下][行调]|"
+    r"收窄|扩大|缩小|增减|增厚|扩张|[涨跌升降增减])"
+    r"(?=(?:[（(]?[%％‰])?[）)]?(?:为|是|达|了|[:：=])?(?:约为?)?[-−－负+]?[\d.．])"
 )
 
 
@@ -353,20 +363,28 @@ def _says_change(seg: str, alias) -> str | None:
     把它读成变动就把一个本来能核的声明拒掉了。
     ⇒ 先把命中的别名从句子里挖掉，再看剩下的部分。
     """
-    剩下 = seg
+    剩下 = "".join(seg.split())
     if alias:
-        剩下 = 剩下.replace(str(alias), "")
+        剩下 = 剩下.replace("".join(str(alias).split()), "")
     for 词 in _DELTA_WORDS:
         if 词 in 剩下:
             return 词
-    return None
+    match = _CHANGE_AT_VALUE.search(剩下)
+    return match.group() if match else None
 
 
 # PDF 换行可能恰好落在数与单位、范围或比较限定词之间。
 _CONTINUATION = re.compile(
     r"(?<=\d)\n(?=" + HEADING_UNIT + r")"
-    r"|(?<=[\d%％‰元万亿天倍次币])\n(?=以[上下内外]|[~～至到]\s*[-−－负+\d.])"
+    r"|(?<=[\d%％‰元万亿天倍次币])\n(?=[~～至到]\s*[-−－负+\d.])"
     r"|(?<=[~～至到])\n(?=[-−－负+\d.])",
+    re.IGNORECASE,
+)
+# 断行可在连接词任意一侧。下一行以代码或年份开头时，短横线可能是列表符号。
+_WRAPPED_RANGE = re.compile(
+    r"(?<=[\d%％‰元万亿天倍次币])\s*(?:以\s*(?=[上下内外])|"
+    r"(?:[-－−–—]{1,2}|[和与])\s*(?=(?:[-−－负+] ?)?"
+    r"(?!(?:19|20)\d{2} ?年|\d{6}(?![\d.．]|\s*" + HEADING_UNIT + r"))[\d.．]))",
     re.IGNORECASE,
 )
 
@@ -388,6 +406,7 @@ def split_segments(text: str) -> list:
     text = join_currency_lines(_normalize_lines(text))
     text = _SPACED_COMMA.sub(",", text)
     text = _CONTINUATION.sub(" ", text)
+    text = _WRAPPED_RANGE.sub(lambda m: m[0].replace("\n", " "), text)
     # 括号中的逗号或换行不能拆掉声明的口径说明。按深度处理嵌套，保留原文。
     segments = []
     start = depth = 0
@@ -459,8 +478,20 @@ _SUBJECTLESS_WORDS = tuple(
 )
 
 
+def _annotations(text: str):
+    """仅拆括号内的列举。括号外的逗号可能是有效的金额千分位。"""
+    depth = 0
+    for token in re.finditer(r"[（）()]|[^（）()]+", text):
+        if token[0] in "（(":
+            depth += 1
+        elif token[0] in "）)":
+            depth = max(depth - 1, 0)
+        elif depth:
+            yield from re.split(r"[,，、]", token[0])
+
+
 def _subject_written(seg: str, registry) -> str | None:
-    """这一句在指标名前面，是不是写着一个**我认不出的主体**。是就返回那截原文。
+    """指标前或指标后的括注是否写了无法识别的主体。是就返回那截原文。
 
     只在 `_entity_in()` 一个主体都没认出来时调用。锚点按序取：认出的指标名、
     近似命中的那个说法。没有指标时检查整段，以免未知的独立公司标题沿用前一主体。
@@ -475,16 +506,35 @@ def _subject_written(seg: str, registry) -> str | None:
     alias, near = _match_alias(registry, seg)
     说法 = alias or (near[0] if near else None)
     锚 = seg.find(说法) if 说法 else len(seg)
-    if 锚 <= 0:
-        return None
-    head = _ENTITY.sub(" ", _PERIOD.sub(" ", seg[:锚]))
+    if 锚 > 0 and (unknown := _unrecognized_subject(seg[:锚])):
+        return unknown
+    # 同业对照常把主体写在指标名或数值后。逐段检查括注，包括嵌套内容，
+    # 不能因为其中一项是已知的单位、分母或年度而放行整段。
+    for note in _annotations(seg[锚:]):
+        part = "".join(note.split())
+        if not part or currency_heading(part) or part in {
+            "合并口径", "合并报表", "合并财务报表", "年报", "本次年度报告", "单位：%", "单位:%", "单位：％",
+        }:
+            continue
+        if "分母" in part and heading_basis(part, registry) == part and part != "分母":
+            continue
+        if unknown := _unrecognized_subject(part):
+            return unknown
+    return None
+
+
+def _unrecognized_subject(text: str) -> str | None:
+    head = _ENTITY.sub(" ", _PERIOD.sub(" ", text))
     原文 = " ".join(head.split())
-    for 词 in _SUBJECTLESS_WORDS + PERIOD_WORDS + _DELTA_WORDS:
+    # 先去掉完整的「上个报告期」，避免只去掉「报告期」后将「上个」误作新主体。
+    if relative := period_marker(head):
+        head = re.sub(r"\s*".join(relative), " ", head)
+    for 词 in PERIOD_WORDS + _SUBJECTLESS_WORDS + _DELTA_WORDS:
         head = head.replace(词, " ")
     剩下 = "".join(
         ch
         if (_is_ideograph(ch) and ch not in _BOUNDARY_CHARS)
-        or (ch.isascii() and ch.isalpha())
+        or (ch.isascii() and ch.isalpha()) or "Ａ" <= ch <= "Ｚ" or "ａ" <= ch <= "ｚ"
         else " "
         for ch in head
     )
@@ -595,7 +645,7 @@ def _judge(
         )
     if "分别" in seg and "," in stated.text:
         return Verdict.NOT_COVERED, "无法区分并列数值与千分位分组，请将每个金额写为单独的声明。"
-    if _NON_EQUALITY.search(_mask(seg)):
+    if _NON_EQUALITY.search("".join(_mask(seg).split())):
         return (
             Verdict.NOT_COVERED,
             "这里只核查单个等值声明。请确认比较关系或括号内金额的正负号，写成明确的数值。",
@@ -866,7 +916,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         if own_e is None and ctx_entity is not None:
             if 生主体:
                 没承.append(
-                    "没有沿用前一句的主体：这句话在指标名前面还写了「" + 生主体
+                    "没有沿用前一句的主体：这句话还写了「" + 生主体
                     + "」，我分不清它是不是另一家公司 —— 是的话，"
                     "沿用前一句的主体就是拿那家公司的数去核它。"
                 )

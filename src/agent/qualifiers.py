@@ -10,17 +10,25 @@ from semantic_layer.definition import MetricDefinition
 
 # 相对时间可能与年报年份同时出现。「2023 年报披露的上年」不可取 2023 年本期列。
 PERIOD_WORDS = (
-    "上年同期", "去年同期", "上一年度", "前一年度", "上一年", "前一年", "上一期", "前一期",
-    "上年", "去年", "前年",
-    "今年", "明年", "往年", "同期", "上期", "期初", "年初",
+    "上年同期", "去年同期",
+    *(
+        prefix + span
+        for prefix in ("上一个", "前一个", "下一个", "上个", "下个", "上一", "前一", "下一")
+        for span in ("会计年度", "会计期间", "会计期", "报告年度", "报告期间", "报告期", "财年", "年度", "年", "期")
+    ),
+    "上报告期", "下报告期", "上财年", "下财年",
+    "上年", "去年", "前年", "今年", "明年", "次年", "下年", "往年",
+    "同期", "上期", "下期", "期初", "年初",
 )
+# 「本次年度报告」「合并口径下年末余额」中的「次年」「下年」跨了词界。
+_NOT_RELATIVE = re.compile(r"[本此首]次(?=年度?报)|口径下(?=[年期])")
 _SCOPE = re.compile(r"母公司|子公司|单体|个别(?:财务)?报表|非合并|未合并|不合并")
 _ATTRIBUTION = re.compile(r"归属(?:于)?母公司(?:所有者|股东)?")
 _BASIS_MARKER = re.compile(r"分母|营业总收入")
 
 
 def period_marker(text: str) -> str | None:
-    compact = "".join(text.split())
+    compact = _NOT_RELATIVE.sub(" ", "".join(text.split()))
     return next((word for word in PERIOD_WORDS if word in compact), None)
 
 
