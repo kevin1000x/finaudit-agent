@@ -6,9 +6,9 @@ current_phase: "02"
 current_phase_name: "执行路径与 Web 壳，待独立复核及外部可访问性验收"
 status: phase-2-partial-phase-3-offline-verified
 stopped_at: "按 D-047 不单独组织 R-3，AC-06 仍 UNVERIFIED。现有线上入口限团队。"
-last_updated: "2026-12-11"
-last_activity: 2026-12-11
-last_activity_desc: "本机核查页与 React 工作台已联调，可按指标检索、查看逐条证据及核对年报完整指纹。C4 引文与 C5 对照保留离线验证。"
+last_updated: "2026-12-12"
+last_activity: 2026-12-12
+last_activity_desc: "本机核查页与 React 工作台已联调，可按指标检索、核对年报完整指纹、复制逐条证据及跳转原件页码。C4 引文与 C5 对照保留离线验证。"
 progress:
   total_phases: 6
   completed_phases: 5   # 0、1、1.5、3、4
@@ -97,7 +97,7 @@ Task 3 人工检查点由操作者指定复核 SC-2 / SC-3 / SC-4 三条，**复
 | | |
 |---|---|
 | 指标定义 | **20 / 20** 合规，`advisory_only` 19.0%，未分类 0 |
-| 测试 | 2026-12-11 Python 3.12.14 干净检出 1,895 项通过，17 项依赖外部 PDF。含三份巨潮原件的结果见[复核记录](../docs/agent/phase-02/WEB.md)。 |
+| 测试 | 2026-12-12 Python 3.12.14 干净检出 `cbabde6` 2,209 项通过，19 项依赖外部 PDF。含三份巨潮原件的结果见[复核记录](../docs/agent/phase-02/WEB.md)。 |
 | 门禁 | **5 道**，与 CI `gates.yml` 逐条相同：pytest / `semantic_layer scan` / `validate` / `check_xrefs` / **`check_gates`**（门禁的门禁，按引入顺序叫「第六道门」），CI 上另跑冻结校验；**供应链 `verify_deps.py` 单独跑，不串进提交链**（它走网络）。⚠️ 2026-11-01 校准：这一格原先写「6 道（第六道 `tests/test_plan_waves.py`）」—— 它本来就在 pytest 里（`testpaths = ["tests"]`），不是独立的一道。第五道（阅读台账）已于 2026-09-11 随 `references/` 移出（`D-043`） |
 | 生产代码 | `src/semantic_layer/` **12 模块**；`src/extractor/` **12 模块**；`src/agent/` **7 模块**（含 `quantities.py`、`qualifiers.py`、`periods.py`）；`src/service/` 含本地复核页（零 Web 框架依赖），`src/knowledge/` 独立运行 |
 | 映射表 | PDF 侧 5 份 **30 / 30**（相等断言）；AKShare 对照侧 3 份 **24 / 30**（**子集**断言，`C-13`） |
