@@ -128,6 +128,171 @@ def check_evidence_binding(page):
     submit(question)
     assert page.locator("#page").text_content() == response["page"]
     assert "合成" not in page.inner_text("#result-title")
+    check_stream(page, question, response)
+
+
+def check_stream(page, question, response):
+    """用同一份真实回答回放坏帧、分片、延迟结束及取消。"""
+    progress = '{"progress":"复核中"}\n'.encode()
+    final = json.dumps(response, ensure_ascii=False).encode() + b"\n"
+    # 即使局部响应里碰巧有一份完整报告，也不能将其作为本次结果。
+    page.route("**/verify/stream", lambda route: route.fulfill(
+        status=206, content_type="application/x-ndjson", body=final
+    ), times=1)
+    page.click("#submit")
+    page.wait_for_selector("#result:visible, #status.error")
+    assert page.locator("#result").is_hidden(), "206 局部响应"
+    for name, body in {
+        "两份报告": final + final,
+        "报告后还有进度": final + progress,
+        "尾行未结束": final + b"{",
+        "缺少末行换行": progress + final[:-1],
+        "只有进度": progress,
+        "无效的 UTF-8": b'{"progress":"a\xff"}\n' + final,
+        "无效进度": b'{"progress":false}\n' + final,
+        "进度混入结果": b'{"progress":"a",' + final[1:],
+    }.items():
+        page.route("**/verify/stream", lambda route: route.fulfill(
+            content_type="application/x-ndjson", body=body
+        ), times=1)
+        page.fill("#text", question)
+        page.click("#submit")
+        page.wait_for_selector("#result:visible, #status.error")
+        assert page.locator("#result").is_hidden(), name
+        assert page.locator("#submit").is_enabled(), name
+        assert page.input_value("#text") == question
+
+    # 拒绝响应头后，立即释放未读的响应体，不等待结束。
+    for status, mime in [(206, "application/x-ndjson"), (200, "application/json")]:
+        page.evaluate("""([status, mime]) => {
+          window.cancelled = false;
+          window.fetch = async () => new Response(new ReadableStream({
+            cancel() { window.cancelled = true; },
+          }), {status, headers: {"Content-Type": mime}});
+        }""", [status, mime])
+        page.click("#submit")
+        page.wait_for_selector("#status.error", timeout=3000)
+        assert page.evaluate("window.cancelled")
+        assert page.locator("#result").is_hidden()
+        assert page.locator("#submit").is_enabled()
+
+    # 在“复”字中间拆包，并且保持连接，直到测试主动关闭。
+    page.evaluate("""() => {
+      window.streams = [];
+      window.fetch = async (url, {signal}) => new Response(new ReadableStream({
+        start(controller) {
+          streams.push({controller, signal, send(text) {
+            const bytes = new TextEncoder().encode(text);
+            controller.enqueue(bytes.slice(0, 15));
+            controller.enqueue(bytes.slice(15));
+          }});
+        },
+      }), {headers: {"Content-Type": "application/x-ndjson; charset=utf-8"}});
+    }""")
+    page.click("#submit")
+    page.evaluate("text => streams[0].send(text)", progress.decode())
+    page.wait_for_function("document.querySelector('#status').textContent === '复核中'")
+    page.evaluate("text => streams[0].send(text)", final.decode())
+    # 编辑后立即重新提交。上一份核查的清理不得把新提交标记为已结束。
+    page.evaluate("""question => {
+      const text = document.querySelector("#text");
+      text.value = " " + question;
+      text.dispatchEvent(new Event("input"));
+      document.querySelector("#query").requestSubmit();
+    }""", question)
+    assert page.evaluate("streams.length === 2 && streams[0].signal.aborted")
+    page.evaluate("text => streams[1].send(text)", progress.decode() + final.decode())
+    page.wait_for_function("document.querySelector('#status').textContent === '复核中'")
+    assert page.locator("#submit").is_disabled()
+    assert page.locator("#result").is_hidden()
+    page.evaluate("streams[1].controller.close()")
+    page.wait_for_selector("#page")
+    assert page.locator("#page").text_content() == response["page"]
+    assert page.locator("#submit").is_enabled()
+    page.clock.install()
+    page.click("#submit")
+    page.evaluate("text => streams[2].send(text)", progress.decode())
+    page.clock.fast_forward(31_000)
+    assert page.evaluate("streams.length === 3 && streams[2].signal.aborted")
+    assert page.locator("#result").is_hidden()
+    assert page.locator("#submit").is_enabled()
+    assert "超时" in page.inner_text("#status")
+
+
+def check_replay(page, url, key, posts):
+    """复算只填入公开原文，不保留到历史状态或自动提交。"""
+    draft = "贵州茅台 2023 年毛利率91.96%，归母净利率50.6%\n复核 + & # = <b>测试</b> 🧾"
+    page.fill("#text", draft)
+    page.click("#submit")
+    page.wait_for_selector("#result")
+    before = len(posts)
+    page.click("#share")
+    link = page.input_value("#url")
+    assert link.startswith(url + f"#bytes={len(draft.encode())}&text=")
+    assert key not in link
+
+    # 初次打开先鉴权，在等待令牌时也清空地址栏。
+    opened = page.context.new_page()
+    requests = []
+    opened.on("request", lambda req: requests.append((req.method, req.url)))
+    opened.goto(link)
+    opened.wait_for_selector("#key")
+    assert opened.url == url and not opened.input_value("#text")
+    opened.fill("#key", key)
+    opened.get_by_text("读取覆盖范围").click()
+    opened.wait_for_selector("#query")
+    assert opened.input_value("#text") == draft
+    assert all(method == "GET" and "text=" not in target for method, target in requests)
+    # 令牌失效后后退，重新鉴权不能带回刚才那条链接的草稿。
+    opened.goto(url + "#bytes=3&text=abc")
+    opened.wait_for_function("document.querySelector('#text').value === 'abc'")
+    opened.route("**/verify/stream", lambda route: route.fulfill(
+        status=401, json={"detail": "请重新输入令牌"}
+    ), times=1)
+    opened.click("#submit")
+    opened.wait_for_selector("#key")
+    opened.evaluate("""() => new Promise(resolve => {
+        addEventListener('popstate', () => resolve(), {once: true})
+        history.back()
+    })""")
+    opened.fill("#key", key)
+    opened.get_by_text("读取覆盖范围").click()
+    opened.wait_for_selector("#query")
+    assert not opened.input_value("#text") and opened.locator("#submit").is_disabled()
+    assert sum(method == "POST" for method, _ in requests) == 1
+    opened.close()
+
+    for bad in [
+        link.split("%25")[0], link.split("%EF%BC%8C")[0], url + "#bytes=120",
+        link[:-1], link + "&bytes=1", link + "&text=x", link + "&auto=1",
+        url + "#text=a&text=b", url + "#text=a&bytes=01", url + "#text=%FF",
+        url + "#text=%00&bytes=1", url + "#text=%20", url + "#text=" + "a" * 8001,
+    ]:
+        page.goto(bad)
+        page.wait_for_function("location.hash === ''")
+        assert "复算链接不完整" in page.inner_text("#status")
+        assert page.locator("#result").is_hidden()
+        assert not page.input_value("#text") and page.locator("#submit").is_disabled()
+
+    page.goto(url + "#" + urlencode({"text": draft}))
+    page.wait_for_function("location.hash === ''")
+    assert page.input_value("#text") == draft
+    assert "旧版" in page.inner_text("#status") and "长度" in page.inner_text("#status")
+    page.goto(link)
+    page.wait_for_function("location.hash === ''")
+    assert page.input_value("#text") == draft
+    assert "旧版" not in page.inner_text("#status")
+    assert page.evaluate("!JSON.stringify(history.state).includes('贵州茅台')")
+    assert len(posts) == before
+    page.click("#submit")
+    page.wait_for_selector("#result")
+    page.evaluate("history.back()")
+    page.wait_for_function("!document.querySelector('#text').value")
+    assert page.locator("#result").is_hidden()
+    page.fill("#text", "当前历史项的草稿")
+    page.evaluate("history.forward()")
+    page.wait_for_function("!document.querySelector('#text').value")
+    assert len(posts) == before + 1
 
 
 def check(browser, url, key):
@@ -178,7 +343,7 @@ def check(browser, url, key):
     page.wait_for_function("async () => (await navigator.clipboard.readText()) === document.querySelector('#page').textContent")
     page.click("#share")
     link = page.input_value("#url")
-    assert key not in link and "#text=" in link
+    assert key not in link and "#bytes=" in link and "&text=" in link
     page.goto(link)
     page.wait_for_selector("#result", state="hidden")
     assert len(posts) == 1
@@ -258,15 +423,8 @@ def check(browser, url, key):
     page.click("#submit")
     page.wait_for_selector("#result")
     assert "0.919649" in page.inner_text("#page")
+    check_replay(page, url, key, posts)
     check_evidence_binding(page)
-    page.fill("#text", sample)
-    page.route("**/verify/stream", lambda route: route.fulfill(
-        content_type="application/x-ndjson", body='{"progress":"checking"}\n'
-    ))
-    page.click("#submit")
-    page.wait_for_selector("#status.error")
-    assert page.locator("#result").is_hidden()
-    assert page.input_value("#text") == sample
     assert not errors
     context.close()
 

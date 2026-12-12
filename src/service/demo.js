@@ -29,6 +29,7 @@ function statusLine(message, error = false) {
 
 function clearResult() {
   pending?.abort();
+  pending = null;
   copySequence++;
   copyEvidence.onclick = null;
   evidenceBar.hidden = true;
@@ -53,15 +54,47 @@ function updateCount() {
   if (over) statusLine("输入超过上限，请删减 " + (bytes - maxBytes) + " 字节后再核查。", true);
 }
 
-// 复算链接只预填。即使配置了模型，也必须由用户主动提交。
+function replaySize(text) {
+  if (!present(text) || text.includes("\0")) return 0;
+  const bytes = new TextEncoder().encode(text).length;
+  return bytes <= maxBytes ? bytes : 0;
+}
+
+// 长度用于发现截断，不能证明来源。旧链接使用表单编码，空格写成加号。
+function readReplay(hash) {
+  if (hash.length > maxBytes * 3 + 48) return null;
+  // 长度放在原文之前。截掉末尾也不会被当作没有长度的旧链接。
+  const match = /^#(?:bytes=([1-9]\d{0,3})&)?text=([^&#]+)$/.exec(hash);
+  if (!match) return null;
+  const legacy = !match[1];
+  try {
+    const text = decodeURIComponent(legacy ? match[2].replaceAll("+", " ") : match[2]);
+    const bytes = replaySize(text);
+    if (!bytes || (!legacy && bytes !== Number(match[1]))) return null;
+    return {text, legacy};
+  } catch {
+    return null;
+  }
+}
+
+// 等待令牌时就从地址栏移除原文。只在鉴权后预填，不自动提交。
+let replayHash = "";
+function takeFragment() {
+  if (!/(?:^#|&)(?:text|bytes)(?:=|&|$)/.test(location.hash)) return;
+  replayHash = location.hash;
+  history.replaceState({replay: performance.now()}, "", "/");
+  prefill();
+}
+
 function prefill() {
-  if ($("query").hidden) return;
-  const shared = new URLSearchParams(location.hash.slice(1)).get("text");
-  if (shared === null) return;
-  history.replaceState(null, "", "/");
-  $("text").value = shared;
+  if ($("query").hidden || !replayHash) return;
+  const draft = readReplay(replayHash);
+  replayHash = "";
+  $("text").value = draft?.text ?? "";
   clearResult();
-  if (!$("submit").disabled) statusLine("已从链接填入原文。请检查后再提交复算。");
+  if (!draft) statusLine("复算链接不完整或无效，请核对原文后重新生成。", true);
+  else if (draft.legacy) statusLine("旧版链接无法核对原文长度。请确认内容完整后再提交复算。");
+  else statusLine("已从链接填入原文。请检查后再提交复算。");
   $("text").focus();
 }
 
@@ -75,6 +108,7 @@ async function request(path, body, signal) {
     method: body ? "POST" : "GET", headers, body, signal,
     credentials: "omit", redirect: "error",
   });
+  signal?.throwIfAborted();
   if (response.status === 401) {
     $("auth").hidden = false;
     $("coverage").hidden = $("query").hidden = $("examples").hidden = true;
@@ -343,36 +377,75 @@ function showResult(item, input) {
   $("result").scrollIntoView({block: "start"});
 }
 
+// 仅进度可即时显示。服务端每行以 LF 结束，收到 EOF 后才能确认结果唯一且完整。
+async function readReport(response, signal) {
+  const invalid = new Error("未收到完整的核查报告，请重试。");
+  const type = response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
+  if (response.status !== 200 || type !== "application/x-ndjson" || !response.body) {
+    if (response.body) void response.body.cancel().catch(() => {});
+    throw invalid;
+  }
+  const reader = response.body
+    .pipeThrough(new TextDecoderStream("utf-8", {fatal: true}), {signal})
+    .getReader();
+  let rest = "";
+  let result;
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      const lines = value.split("\n");
+      lines[0] = rest + lines[0];
+      rest = lines.pop();
+      for (const line of lines) {
+        if (result) throw invalid;
+        const item = JSON.parse(line);
+        if (!item || typeof item !== "object" || Array.isArray(item)) throw invalid;
+        if ("progress" in item) {
+          if (Object.keys(item).length !== 1 || !present(item.progress)) throw invalid;
+          statusLine(item.progress);
+        } else {
+          result = item;
+        }
+      }
+    }
+    if (rest || !result) throw invalid;
+    return result;
+  } catch {
+    void reader.cancel().catch(() => {});
+    throw invalid;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 $("query").onsubmit = async event => {
   event.preventDefault();
   if ($("submit").disabled) return;
   clearResult();
-  pending = new AbortController();
-  const {signal} = pending;
+  const controller = new AbortController();
+  pending = controller;
+  const {signal} = controller;
+  const timer = setTimeout(() => controller.abort(), 30_000);
   const input = $("text").value;
   updateCount();
   statusLine("正在提交…");
   try {
     const response = await request("/verify/stream", JSON.stringify({text: input}), signal);
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "";
-    while (!signal.aborted) {
-      const {done, value} = await reader.read();
-      if (signal.aborted) return;
-      if (done) throw new Error("连接中断，没有收到完整证据页。");
-      const lines = (rest + value).split("\n");
-      rest = lines.pop();
-      for (const line of lines) {
-        const item = JSON.parse(line);
-        if (item.progress) statusLine(item.progress);
-        if (typeof item.page === "string") return showResult(item, input);
-      }
-    }
+    const item = await readReport(response, signal);
+    if (!signal.aborted) showResult(item, input);
   } catch (error) {
-    if (!signal.aborted) failure(error);
+    if (pending !== controller) return;
+    if (signal.aborted) statusLine("核查服务响应超时，请重试。", true);
+    else failure(error);
   } finally {
-    pending = null;
-    updateCount();
+    clearTimeout(timer);
+    // 编辑后可以立即重新提交。旧请求清理时不碰新请求的状态。
+    if (pending === controller) {
+      pending = null;
+      updateCount();
+    }
   }
 };
 
@@ -397,8 +470,18 @@ $("copy").onclick = () => copy($("page"), "完整报告");
 $("copyLink").onclick = () => copy($("url"), "复算链接");
 $("share").onclick = () => {
   copySequence++;
+  const text = $("text").value;
+  const bytes = replaySize(text);
   const url = new URL("/", location.origin);
-  url.hash = new URLSearchParams({text: $("text").value});
+  try {
+    if (!bytes) throw new Error();
+    url.hash = "bytes=" + bytes + "&text=" + encodeURIComponent(text);
+  } catch {
+    $("link").hidden = true;
+    $("url").value = "";
+    $("action").textContent = "原文包含无法写入复算链接的内容。";
+    return;
+  }
   $("url").value = url.href;
   $("link").hidden = false;
   $("action").textContent = "";
@@ -421,7 +504,16 @@ for (const button of document.querySelectorAll("#clear, .tiles button")) {
     $("text").focus();
   };
 }
-window.addEventListener("hashchange", prefill);
+window.addEventListener("hashchange", takeFragment);
+// 清空片段后，前后两个历史项可能都是 /。此时只有 popstate。
+window.addEventListener("popstate", () => {
+  if (location.hash) return;
+  replayHash = "";
+  $("text").value = "";
+  if ($("query").hidden) return;
+  clearResult();
+});
 $("auth").addEventListener("submit", coverage);
 $("retry").onclick = coverage;
+takeFragment();
 coverage();
