@@ -83,26 +83,7 @@ class Demo(BaseHTTPRequestHandler):
         status, payload = read_json(self.headers, self.rfile, api.MAX_VERIFY_BYTES)
         if status != 200:
             return self._json(status, payload)
-
-        def emit(event):
-            self.wfile.write((json.dumps(event) + "\n").encode("ascii"))
-            self.wfile.flush()
-
-        def progress(message):
-            # 通过真实入口的校验后再开流，仍能把非法输入作为 HTTP 400 返回。
-            if not self._streaming:
-                self._headers(200, "application/x-ndjson")
-                self._streaming = True
-            emit({"progress": message})
-
-        self._streaming = False
-        try:
-            status, body = api._verify(payload, progress)
-            if status != 200:
-                return self._json(status, body)
-            emit(body)
-        except ConnectionError:
-            return  # 浏览器关闭了页面
+        api._stream_verify(payload, self.wfile, self._headers, self._json)
 
 
 def check_browser_token() -> None:

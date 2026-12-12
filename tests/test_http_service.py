@@ -26,6 +26,14 @@ class Wire:
         self.sent.extend(data)
 
 
+def serve_wire(wire, monkeypatch):
+    def server(address, handler):
+        return SimpleNamespace(serve_forever=lambda: handler(wire, ("127.0.0.1", 1), None))
+
+    monkeypatch.setattr(http.server, "HTTPServer", server)
+    api.serve(host="127.0.0.1", port=8100)
+
+
 @pytest.fixture
 def request_http(monkeypatch):
     monkeypatch.delenv(api.TOKEN_ENV, raising=False)
@@ -45,17 +53,13 @@ def request_http(monkeypatch):
 
         wire.source.read = read
 
-        def server(address, handler):
-            return SimpleNamespace(serve_forever=lambda: handler(wire, ("127.0.0.1", 1), None))
-
-        monkeypatch.setattr(http.server, "HTTPServer", server)
         monkeypatch.setenv(api.TOKEN_ENV, token)
         if path == "/verify/stream":
             from service.__main__ import Demo
 
             Demo(wire, ("127.0.0.1", 1), SimpleNamespace(server_port=8100))
         else:
-            api.serve(host="127.0.0.1", port=8100)
+            serve_wire(wire, monkeypatch)
         response = HTTPResponse(Wire(bytes(wire.sent)))
         response.begin()
         data = response.read()
@@ -163,8 +167,110 @@ def test_early_browser_navigation_does_not_raise_on_response_write(monkeypatch):
 
     monkeypatch.delenv(api.TOKEN_ENV, raising=False)
     wire = Gone(b"GET /coverage HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    def server(address, handler):
-        return SimpleNamespace(serve_forever=lambda: handler(wire, ("127.0.0.1", 1), None))
-    monkeypatch.setattr(http.server, "HTTPServer", server)
-    api.serve(host="127.0.0.1", port=8100)
+    serve_wire(wire, monkeypatch)
     assert not wire.sent
+
+
+def stream_request(path, payload):
+    body = json.dumps(payload).encode()
+    return (
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8100\r\n"
+        "Content-Type: application/json\r\nAccept: application/x-ndjson\r\n"
+        f"X-Finaudit-Token: test-token\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode() + body
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    ("/verify", "贵州茅台 2023 年毛利率是多少？"),
+    ("/audit/verify/", "贵州茅台 2023 年净利率 50.6%。\n不含数字的说明。"),
+    ("/audit/verify", "000651 2023 年毛利率是多少？"),
+])
+def test_progress_precedes_each_stage_of_a_single_verification(monkeypatch, path, text, capsys):
+    monkeypatch.setenv(api.TOKEN_ENV, "test-token")
+    monkeypatch.setattr(api, "_provider", lambda: None)
+    payload = {"text": text}
+    expected = api.verify_endpoint(payload)[1]
+    wire = Wire(stream_request(path, payload))
+    read_input, render_report = api.read_input, api.render_report
+    stages = []
+
+    def observe(work):
+        def checked(*args, **kwargs):
+            sent = bytes(wire.sent).partition(b"\r\n\r\n")[2]
+            stages.append((work.__name__, sent))
+            return work(*args, **kwargs)
+        return checked
+
+    monkeypatch.setattr(api, "read_input", observe(read_input))
+    monkeypatch.setattr(api, "render_report", observe(render_report))
+    serve_wire(wire, monkeypatch)
+    response = HTTPResponse(Wire(bytes(wire.sent)))
+    response.begin()
+    assert response.status == 200 and response.headers.get_content_type() == "application/x-ndjson"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Vary"] == "Accept"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert "Content-Length" not in response.headers
+    first, second, final = response.read().splitlines(keepends=True)
+    assert all(line.endswith(b"\n") for line in (first, second, final))
+    assert stages == [("read_input", first), ("render_report", first + second)]
+    for event in map(json.loads, (first, second)):
+        assert set(event) == {"progress"} and isinstance(event["progress"], str) and event["progress"]
+    assert json.loads(final) == expected
+    assert capsys.readouterr() == ("", "")
+
+
+def test_ndjson_uses_the_same_utf8_and_surrogate_escapes_as_json(monkeypatch, request_http):
+    payload = {"text": "贵州茅台 2023 年毛利率是多少？" + chr(0xD800)}
+    status, result, _, headers = request_http("POST", "/verify", body=json.dumps(payload).encode())
+    assert status == 200
+    wire = Wire(stream_request("/verify", payload))
+    serve_wire(wire, monkeypatch)
+    first, second, final = bytes(wire.sent).partition(b"\r\n\r\n")[2].splitlines()
+    assert not first.isascii() and not second.isascii()
+    assert "贵州茅台".encode() in final and b"\\ud800" in final
+    assert json.loads(final.decode("utf-8")) == result
+    assert headers["Vary"] == "Accept"
+
+
+@pytest.mark.parametrize("error", [BrokenPipeError, TimeoutError])
+def test_disconnect_during_first_progress_stops_before_model(monkeypatch, error):
+    class Gone(Wire):
+        def sendall(self, data):
+            if b"\r\n\r\n" in self.sent:
+                raise error
+            super().sendall(data)
+
+    monkeypatch.setenv(api.TOKEN_ENV, "test-token")
+    monkeypatch.setattr(api, "_provider", lambda: pytest.fail("首帧断开后不应继续核查或重试"))
+    wire = Gone(stream_request("/verify", {"text": "贵州茅台 2023 年毛利率是多少？"}))
+    serve_wire(wire, monkeypatch)
+    assert b"application/x-ndjson" in wire.sent
+
+
+@pytest.mark.parametrize(("path", "accept"), [
+    ("/verify", ["*/*"]), ("/verify", ["application/json"]),
+    ("/verify", ["application/x-ndjson;q=0"]),
+    ("/verify", ["application/json, application/x-ndjson"]),
+    ("/verify", ["application/x-ndjson", "application/json"]),
+    ("/answer", ["application/x-ndjson"]),
+])
+def test_only_explicit_stream_requests_on_verify_change_the_wire_format(request_http, path, accept):
+    body = b'{"text":"x","question":"x"}'
+    headers = [f"Content-Length: {len(body)}"] + [f"Accept: {value}" for value in accept]
+    status, result, _, _ = request_http("POST", path, body=body, headers=headers)
+    assert status == 200 and "page" in result
+
+
+@pytest.mark.parametrize(("body", "token", "expected"), [
+    (b"{}", "required", 401), (b"{", "", 400), (b'{"text":" "}', "", 400),
+    (json.dumps({"text": "a" * 8001}).encode(), "", 400),
+    (b'{"text":"x"}', "", 503),
+])
+def test_stream_rejections_keep_json_status_and_never_run_model(request_http, monkeypatch, body, token, expected):
+    monkeypatch.setattr(api, "_available_registry", lambda: None)
+    monkeypatch.setattr(api, "_provider", lambda: pytest.fail("拒绝请求不应调用模型"))
+    headers = ["Accept: application/x-ndjson", f"Content-Length: {len(body)}"]
+    status, data, reads, _ = request_http("POST", "/verify", body=body, headers=headers, token=token)
+    assert status == expected and data["detail"]
+    assert reads == ([] if expected == 401 else [len(body)])

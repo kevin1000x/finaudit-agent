@@ -22,6 +22,7 @@ HTTP 那一层由部署方给 —— 理由见包的 docstring。
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import sys
 from functools import lru_cache
@@ -390,7 +391,7 @@ def verify_endpoint(payload) -> tuple:
 
 
 def _verify(payload, progress=None) -> tuple:
-    """本地演示和 /verify 共用整个核查过程。只有演示页订阅进度。"""
+    """本地演示和 /verify 共用整个核查过程。HTTP 层可按需订阅进度。"""
     if not isinstance(payload, dict):
         return 400, {"detail": "请求体要是一个 JSON 对象，且带一个 text 字段"}
     # `D-010` 边界补充：**只收一段话**。不收文件、不收结构化载荷、不落盘。
@@ -469,6 +470,35 @@ def coverage_endpoint() -> tuple:
 # ⇒ 闸门加在 `agent.verify.MAX_CHECKABLE_CLAIMS` 上（现为 24），**不是**往这里加线程池 ——
 # 加线程池等于开始在这一层维护并发状态，而无状态是 `D-021` 豁免三的前提。
 
+_NDJSON = "application/x-ndjson"
+
+
+def _encode_json(value):
+    # 题面可能含孤立代理字符。仅把它们转义回 JSON，中文直接输出 UTF-8。
+    return json.dumps(value, ensure_ascii=False).encode("utf-8", "backslashreplace")
+
+
+def _stream_verify(payload, writer, send_headers, send_json):
+    """校验通过才开流。每条进度单独刷出，最后一行原样交付同一次核查的结果。"""
+    opened = False
+
+    def emit(event):
+        nonlocal opened
+        if not opened:
+            send_headers(200, _NDJSON)
+            opened = True
+        writer.write(_encode_json(event) + b"\n")
+        writer.flush()
+
+    try:
+        status, body = _verify(payload, lambda message: emit({"progress": message}))
+        if status == 200:
+            emit(body)
+        elif not opened:
+            send_json(status, body)
+    except (ConnectionError, TimeoutError):
+        return  # 浏览器已断开，停止当前请求，不重复核查或补发响应。
+
 
 def serve(host: str | None = None, port: int | None = None):  # pragma: no cover - 手工用
     """起服务。`python -m service.api` 就是它。
@@ -476,7 +506,6 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
     `host` / `port` 不给时从环境读（`HOST` / `PORT`）—— 缩到零的托管平台
     是靠 `$PORT` 告诉你监听哪里的。
     """
-    import json
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     host = host if host is not None else os.environ.get("HOST", "127.0.0.1")
@@ -495,18 +524,23 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
 
+        def _headers(self, status, mime, size=None):
+            self.send_response(status)
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+            if status == 200 and self._route() == "/verify":
+                self.send_header("Vary", "Accept")
+            if size is not None:
+                self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+
         def _send(self, status: int, body: dict):
-            # 题面可能含孤立代理字符。把它转义回 JSON，保持 UTF-8 字节合法。
-            raw = json.dumps(body, ensure_ascii=False).encode("utf-8", "backslashreplace")
+            raw = _encode_json(body)
             try:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
+                self._headers(status, "application/json", len(raw))
                 self.wfile.write(raw)
-            except ConnectionError:
+            except (ConnectionError, TimeoutError):
                 # 页面切换或输入变化会取消进行中的请求。
                 self.close_connection = True
 
@@ -550,6 +584,10 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
             status, payload = read_json(self.headers, self.rfile, limit)
             if status != 200:
                 return self._send(status, payload)
+            # 仅单独、显式请求 NDJSON 时开流。通配符、多值或旧客户端仍收 JSON。
+            accept = self.headers.get_all("Accept", [])
+            if route == "/verify" and len(accept) == 1 and accept[0].strip(" \t").lower() == _NDJSON:
+                return _stream_verify(payload, self.wfile, self._headers, self._send)
             self._send(*endpoint(payload))
 
         def log_message(self, *args):
