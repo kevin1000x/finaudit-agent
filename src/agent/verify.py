@@ -43,7 +43,10 @@ from semantic_layer.explain import wrap
 from .answer import Answer, answer_question, refusal_reason, render_answer
 from .periods import mask_annual_dates
 from .qualifiers import PERIOD_WORDS, heading_basis, period_marker, separate_scope
-from .quantities import AMOUNT, HEADING_UNIT, SCALE, SPLIT_CURRENCY, UNIT_PATTERN
+from .quantities import (
+    AMOUNT, HEADING_UNIT, SCALE, UNIT_PATTERN,
+    currency_heading, declares_yuan, foreign_currency, join_currency_lines,
+)
 from .intent import (
     _AMBIGUOUS_PREFIX,
     _AMBIGUOUS_SUFFIX,
@@ -118,16 +121,24 @@ class ReadAs(Enum):
 #: 切分排在它前面，带千分位的数活不到那一步。注释与事实对不上。
 #:
 #: ⇒ 判据仍然只看标点：半角逗号**两侧都是数字**时不是断句符。
-#: 全角「，」永远不出现在数里，所以只有半角这一个例外。
+#: 全角「，」仅在下方的严格三位分组中转成半角，其余位置照常断句。
 #: ⚠️ 顺带把另一处同形的坑也堵了：`分别是 1,2` 原先会被切成两段、
 #: 两个数各自被判一次 —— 而 `numbers_in()` 抬头写死了「一句话里剩下两个数时
 #: 不挑一个」。不切之后它们落在同一段，由 `extra` 兜成 `NOT_COVERED`。
-_SPLIT = re.compile(r"[（(）)]|(?:[。；;！？?\n，]|!(?!\s*=)|(?<![0-9]),|,(?![0-9]))+")
+_SPLIT = re.compile(r"[（(）)]|(?:[。；;！？?\n，]|!(?!\s*=)|(?<!\d),|,(?!\d))+")
+
+# PDF 会在千分位两侧插入空格或换行。只连接数字，不吞下一家公司的代码或年份。
+# 不规则分组留给 _NUMBER 拆成多个数，避免只拿逗号前的部分参与比较。
+_SPACED_COMMA = re.compile(
+    r"(?<!\d{4})(?<=\d)[ \n]*，[ \n]*(?=\d{3}(?!\d))"
+    r"|"
+    r"(?<!\d{6})(?<=\d)[ \n]*,[ \n]*(?!(?:19|20)\d{2}\s*年|\d{6}(?!\d))(?=\d)"
+)
 
 #: 数值。**逗号分组**（`1,477`）要在小数点之前一并吃掉，
 #: 否则 `1,477.5` 会被切成 `1` 与 `477.5` 两个数 —— 两个都是假的。
 _NUMBER = re.compile(
-    r"(?<![\d.．])((?:[-−－负+]\s*)?(?:\d+(?:,\d{3})*(?:[.．]\d+)?|[.．]\d+))"
+    r"(?<![\d.．])((?:[-−－负+]\s*)?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:[.．]\d+)?|[.．]\d+))"
     r"\s*(" + UNIT_PATTERN + ")?", re.IGNORECASE,
 )
 _NUMERIC_TRANSLATION = str.maketrans({"−": "-", "－": "-", "负": "-", "．": ".", ",": "", " ": ""})
@@ -375,7 +386,8 @@ def split_segments(text: str) -> list:
     `NOT_CHECKABLE` 兜住 —— 多出一条「不是可核声明」是**正当输出**，
     不是缺陷。
     """
-    text = SPLIT_CURRENCY.sub(r"\1 ", _normalize_lines(text))
+    text = join_currency_lines(_normalize_lines(text))
+    text = _SPACED_COMMA.sub(",", text)
     text = _CONTINUATION.sub(" ", text)
     # 括号中的逗号或换行不能拆掉声明的口径说明。按深度处理嵌套，保留原文。
     segments = []
@@ -561,6 +573,7 @@ def _judge(
     registry,
     seg: str,
     extra: list,
+    heading_currency: str | None = None,
 ) -> tuple:
     """`(判定, 理由)`。**这是全模块唯一决定五态的地方。**
 
@@ -580,6 +593,8 @@ def _judge(
             "并列（「分别是 a 和 b」）都长这样。挑一个来核会得出一个"
             "看起来正常的错判定，所以不挑。一句一个数再试一次。",
         )
+    if "分别" in seg and "," in stated.text:
+        return Verdict.NOT_COVERED, "无法区分并列数值与千分位分组，请将每个金额写为单独的声明。"
     if _NON_EQUALITY.search(_mask(seg)):
         return (
             Verdict.NOT_COVERED,
@@ -598,7 +613,12 @@ def _judge(
         return Verdict.NOT_COVERED, refusal_reason(answer)
 
     unit_warning = ""
-    if not _compatible_unit(answer.metric_id or "", stated.unit):
+    currency = foreign_currency(seg)
+    if answer.metric_id in _AMOUNT_METRICS:
+        currency = currency or heading_currency
+    if currency:
+        unit_warning = f"声明中的单位「{currency}」涉及外币，无法与人民币直接换算，未作数值比较。"
+    elif not _compatible_unit(answer.metric_id or "", stated.unit):
         unit_warning = f"声明中的单位「{stated.unit}」与指标不匹配或无法换算，未作数值比较。"
 
     defn = registry.definitions.get(answer.metric_id) if answer.metric_id else None
@@ -730,6 +750,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     # 独立标题的限定也约束下一条写全公司和年份的声明。公司和年份始终单独判断。
     口径限定 = []
     期间限定 = []
+    币种限定 = 币种范围 = None
     #: 已经打出去几次问。见 `MAX_CHECKABLE_CLAIMS` 的注释。
     问过 = 0
 
@@ -753,6 +774,9 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         分母 = heading_basis(seg, registry) if stated is None else None
         if 分母 and 分母 != "分母" and "".join(seg.split()) in (分母, f"（{分母}）", f"({分母})"):
             # 纯限定短语不构成新主体。有任何额外文字时保留主体边界检查。
+            生主体 = None
+
+        if stated is None and currency_heading(seg):
             生主体 = None
 
         if 范围:
@@ -788,7 +812,17 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         else:
             下一期间 = ctx_period
 
+        # 独立币种标题作用于同主体、同年度的金额，明确切换主体、期间或人民币才解除。
+        # 临时读不出主体（如插入一行注释）不证明发生了切换。
+        if 币种限定 and (
+            declares_yuan(seg)
+            or (币种范围 and isinstance(own_e, str) and own_e != 币种范围[0])
+            or (币种范围 and isinstance(own_p, int) and own_p != 币种范围[1])
+        ):
+            币种限定 = 币种范围 = None
         if stated is None:
+            if currency := foreign_currency(seg, heading=True):
+                币种限定, 币种范围 = currency, None
             口径限定.extend(word for word in (范围, 分母) if word)
             期间限定.extend(word for word in (相对, 非年度) if word)
             # 这一句不可核，但主体与期间可能就写在它里面，留给后面用。
@@ -861,9 +895,14 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             前缀 += "（" + 限定 + "）"
             承.append("前文限定「" + 限定 + "」")
         asked = (前缀 + seg) if 前缀 else seg
-        inherited = "、".join(承) + " 承自前一句" if 承 else None
-
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
+        # 币种只限定比较，不能进入指标选择或取数。
+        if 币种限定:
+            if isinstance(下一主体, str) and isinstance(下一期间, int):
+                币种范围 = (下一主体, 下一期间)
+            if answer.metric_id in _AMOUNT_METRICS:
+                承.append("前文限定「" + 币种限定 + "」")
+        inherited = "、".join(承) + " 承自前一句" if 承 else None
         问过 += 1
 
         if answer.refused and 口径限定:
@@ -875,7 +914,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         期间限定.clear()
         ctx_entity, ctx_period = 下一主体, 下一期间
 
-        verdict, reason = _judge(answer, stated, registry, seg, extra)
+        verdict, reason = _judge(answer, stated, registry, seg, extra, 币种限定)
         reason = "".join(没承) + reason
         claims.append(
             Claim(

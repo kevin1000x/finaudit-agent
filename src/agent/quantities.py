@@ -16,22 +16,39 @@ SCALE = {
     "%": Decimal("0.01"), "％": Decimal("0.01"), "‰": Decimal("0.001"),
     "个百分点": Decimal("0.01"), "百分点": Decimal("0.01"),
 }
-# 也识别常见但无法换算的单位，避免把「万美元」读成「万」去比人民币。
-_CURRENCIES = ("美元", "美金", "港元", "港币", "欧元", "日元", "英镑", "USD", "HKD", "EUR")
-_VALID_UNITS = [u for u in SCALE if u]
-_FOREIGN = [prefix + currency for currency in _CURRENCIES for prefix in ("", "万", "亿", "百万")]
+# 只用于拒绝未经换算的数，不据此选汇率或改算指标。
+_CURRENCIES = (
+    "美元", "美金", "港元", "港币", "欧元", "日元", "日圆", "英镑", "韩元", "澳元", "加元",
+    "新加坡元", "新台币", "台币", "瑞士法郎", "卢布", "印度卢比", "泰铢",
+    "USD", "HKD", "EUR", "JPY", "GBP", "KRW", "AUD", "CAD", "SGD", "TWD", "CHF", "RUB",
+    "INR", "THB", "US$", "HK$", "A$", "C$", "$", "＄", "€", "£", "￡", "₩", "₽", "₹",
+)
+
+
+# PDF 文本层可能在同一币种内插入空白。英文代码需完整，如 USDA 不是 USD。
+def _spaced(name: str) -> str:
+    def letter(c):
+        return f"[{c}{chr(ord(c) + 0xfee0)}]" if "A" <= c <= "Z" else re.escape(c)
+    tail = r"(?![a-zａ-ｚ])(?:\s*[$＄])?" if name.isalpha() and name.isascii() else ""
+    return r"\s*".join(map(letter, name)) + tail
+
+
+_FX = "(?:" + "|".join(map(_spaced, _CURRENCIES)) + ")"
+_MULTIPLE = r"(?:百万|[千万亿])?"
+_FX_UNIT = r"(?:(?:百万|[千万亿])\s*)?" + _FX
 _OTHER = ["股", "万股", "亿股", "基点", "bps", "bp", "元/股", "吨", "万吨", "人", "万人"]
-_UNITS = sorted(_VALID_UNITS + _FOREIGN + _OTHER, key=len, reverse=True)
+_UNITS = sorted([u for u in SCALE if u] + _OTHER, key=len, reverse=True)
 # 「600309 万华化学」与「600519 股票」中的数字仍为代码。
 UNIT_END = r"(?=[^一-鿿]|以[上下内外]|左右|上下|附近|不等|之间|整|$)"
+
 
 # 只有六位代码后和新行开头的单字才可能是公司名首字。行内数值后的
 # 「元」「万」等即使后面接着一句中文也要保留。完整币种优先于前缀。
 def _pattern(*, heading: bool) -> str:
-    alternatives = []
+    alternatives = [_FX_UNIT + (UNIT_END if heading else "")]
     for unit in _UNITS:
         token = re.escape(unit)
-        if unit[0] in "万亿" and unit[1:] in (*_CURRENCIES, "人民币", "元"):
+        if unit[0] in "万亿" and unit[1:] in ("人民币", "元"):
             token = unit[0] + r"\s*" + token[1:]
         if heading and unit in {"亿", "万", "股", "天", "人", "元", "次", "倍"}:
             token += UNIT_END
@@ -41,8 +58,67 @@ def _pattern(*, heading: bool) -> str:
 
 UNIT_PATTERN = _pattern(heading=False)
 HEADING_UNIT = _pattern(heading=True)
-# 避免把公司新行吸进上一条数字。此处只连接已经开始的币种后半段。
-SPLIT_CURRENCY = re.compile(
-    r"(\d *[万亿])\n(?=(?:" + "|".join([*_CURRENCIES, "人民币"]) + r"|元" + UNIT_END + "))",
+
+_CURRENCY = re.compile(r"(?<![a-zａ-ｚ])" + _FX, re.IGNORECASE)
+_YUAN = r"(?:人民币|(?<![a-z])(?:CNY|RMB)(?![a-z])|[￥¥])"
+_PREFIX = re.compile(rf"(?<![a-zａ-ｚ])(?:{_FX}|{_YUAN})\s*$", re.IGNORECASE)
+_LABEL = r"(?:(?:金额|货币)?单位|币种|币别|货币)[:：为=]?"
+_PRICING = r"(?:计价|计|折算|结算)"
+_CURRENCY_NOTE = rf"[（(](?:{_LABEL}|折合|折算为|以|按)?({_FX_UNIT}){_PRICING}?[）)]"
+# 字段标题、数字前后及括号内的币种才是限定。「美元汇率波动」不是单位标题。
+_TAG = re.compile(
+    rf"{_LABEL}({_FX_UNIT})|{_CURRENCY_NOTE}|(?:以|按)({_FX})(?={_PRICING})|^({_FX_UNIT})$",
     re.IGNORECASE,
 )
+_AMOUNT = re.compile(
+    # 「亿元 美元汇率稳定」里的第二个币种修饰汇率。「亿元 美元计价」仍有币种冲突。
+    rf"\d{_MULTIPLE}({_FX})|\d{_MULTIPLE}元({_FX})(?!汇率)"
+    rf"|(?<![a-zａ-ｚ])({_FX})(?=(?:为|是|约为?|:|：|=)?[-−－负+]?[\d.．])",
+    re.IGNORECASE,
+)
+_HEADING = re.compile(
+    rf"[（(]?(?:{_LABEL}元?{_MULTIPLE})?(?:{_LABEL})?(?:{_FX_UNIT}|{_YUAN}元?)[）)]?", re.IGNORECASE,
+)
+_RMB = re.compile(
+    rf"(?:{_LABEL}|\d{_MULTIPLE}元?){_YUAN}|[（(]{_YUAN}[）)]|^{_YUAN}元?$"
+    rf"|{_YUAN}(?=[-−－负+]?\d)|(?:以|按){_YUAN}(?=计|结算)", re.IGNORECASE,
+)
+
+
+def currency_prefix(text: str, at: int) -> bool:
+    """'USD 600309' 的六位数也不能作为下一条声明的股票代码。"""
+    return bool(_PREFIX.search(text[max(0, at - 20):at]))
+
+
+def currency_heading(text: str) -> bool:
+    return bool(_HEADING.fullmatch("".join(text.split())))
+
+
+def declares_yuan(text: str) -> bool:
+    return bool(_RMB.search("".join(text.split())))
+
+
+def foreign_currency(text: str, *, heading: bool = False) -> str | None:
+    compact = "".join(text.split())
+    match = _TAG.search(compact)
+    if not match and not heading:
+        match = _AMOUNT.search(compact)
+    return match[match.lastindex] if match else None
+
+
+# 只在单位已经开始或有明确币种时拼接，避免把「万华化学」等公司标题吸入前一条。
+_SUFFIX_BREAK = re.compile(
+    rf"(?<=[万亿元])\n(?=(?:{_FX}|人民币|元){UNIT_END})"
+    rf"|(?<=[\d万亿元])\n(?={_CURRENCY_NOTE})", re.IGNORECASE,
+)
+_PREFIX_BREAK = re.compile(
+    rf"(?<![a-zａ-ｚ:：])({_FX})\n(?=[-−－负+]?(?!\d{{6}}(?!\d)|(?:19|20)\d{{2}}年)\d)", re.IGNORECASE,
+)
+
+
+def join_currency_lines(text: str) -> str:
+    if "\n" not in text:
+        return text
+    text = _CURRENCY.sub(lambda m: m.group().replace("\n", " "), text)
+    text = _SUFFIX_BREAK.sub(" ", text)
+    return _PREFIX_BREAK.sub(r"\1 ", text)

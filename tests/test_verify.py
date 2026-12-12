@@ -1009,3 +1009,52 @@ def test_bom_does_not_join_separate_amounts_or_authorize_blank_input(monkeypatch
     _, body = api.verify_endpoint({"text": text})
     assert body["report"]["claims"][0]["verdict"] == "NOT_COVERED"
     assert api.verify_endpoint({"text": "\ufeff" * api.MAX_VERIFY_BYTES + text})[0] == 400
+
+
+@pytest.mark.parametrize("separator", [", ", " , ", ",\ufeff", ",\n", "\n, ", ",\u202f", ",\u3000"])
+def test_pasted_grouped_amount_stays_one_claim(registry, source, separator):
+    text = f"600519 2023 年营运资金 1{separator}764.7491 亿元。"
+    report = read_input(text, registry, source=source)
+    assert _verdicts(report) == [Verdict.CONSISTENT]
+    assert report.claims[0].stated.text == "1,764.7491 亿元"
+    assert report.claims[0].stated.value == Decimal("176474910000")
+
+
+def test_repeated_grouping_distinguishes_revenue_from_following_company():
+    text = "600519 2023 年营运资金 176, 474,\n910, 000 元, 600309 2019 年毛利率 50%"
+    assert split_segments(text) == [
+        "600519 2023 年营运资金 176,474,910,000 元", "600309 2019 年毛利率 50%",
+    ]
+    for following in ["600309 2019 年毛利率 50%", "2023 年毛利率 91.96%"]:
+        assert split_segments("营运资金 1, " + following) == ["营运资金 1", following]
+
+
+@pytest.mark.parametrize("amount", [
+    "1,7645.7491 亿元", "1,7645 亿元", "1000,111 亿元", "1, 2", "分别为 1, 764",
+    "1,76,491 亿元", "4.5, 5.0", "1, 7645.7491 亿元", "1,764,5000.01 元",
+])
+def test_ambiguous_or_malformed_grouping_does_not_compare_a_partial_amount(registry, source, amount):
+    report = read_input("600519 2023 年营运资金 " + amount, registry, source=source)
+    assert _verdicts(report) == [Verdict.NOT_COVERED]
+
+
+@pytest.mark.parametrize("amount", [
+    "１, 764.7491 亿元", "1, ７６４.7491 亿元", "1，764.7491 亿元", "１，７６４．７４９１ 亿元", "１,７６４．７４９１ 亿元",
+    "1，\n764.7491 亿元", "176，474，910，000 元", "176，474, 910，000 元",
+])
+def test_fullwidth_group_separator_requires_a_three_digit_group(registry, source, amount):
+    report = read_input("600519 2023 年营运资金 " + amount, registry, source=source)
+    claim, = report.claims
+    assert claim.stated.value == Decimal("176474910000")
+    # 一元精度和万分之一亿元精度不同，不能因为归一后的数值相同就给出同一判定。
+    if amount.endswith("亿元"):
+        assert claim.stated.tolerance == Decimal("5000")
+        assert claim.verdict is Verdict.CONSISTENT
+    else:
+        assert claim.stated.tolerance == Decimal("0.5")
+        assert claim.verdict is Verdict.INCONSISTENT
+
+
+def test_fullwidth_separator_still_delimits_two_companies_or_new_years():
+    for following in ["600309 2019年毛利率 50%", "2023年毛利率 91.96%", "2019 至 2023 年"]:
+        assert split_segments("毛利率 1，" + following) == ["毛利率 1", following]

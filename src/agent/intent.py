@@ -38,7 +38,7 @@ from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
 from .periods import _PERIOD, sub_annual_period
 from .qualifiers import denominator_conflict, period_marker, separate_scope
-from .quantities import HEADING_UNIT
+from .quantities import HEADING_UNIT, currency_prefix
 
 __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
 
@@ -54,7 +54,7 @@ def entity_codes(text: str) -> list[re.Match[str]]:
     for match in _ENTITY.finditer(text):
         start, end = match.span()
         # 小数、千分位与币种标记。逗号也可能分隔两家公司，不能一律排除。
-        if start and text[start - 1] in ".．￥¥$":
+        if start and (text[start - 1] in ".．" or currency_prefix(text, start)):
             continue
         if re.search(r"(?<!\d)\d{1,3},$", text[max(0, start - 5):start]):
             continue
