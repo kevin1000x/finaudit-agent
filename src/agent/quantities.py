@@ -126,10 +126,6 @@ def normalize_unit(text: str) -> str:
     return re.sub(r"RMB|CNY", "人民币", "".join(text.split()), flags=re.IGNORECASE)
 
 
-def parenthetical_amount(text: str, at: int) -> bool:
-    return bool(_AMOUNT_IN_PARENS.match(normalize_unit(text[at:at + 32])))
-
-
 def amount_labels(text: str) -> tuple[str, ...]:
     compact = normalize_unit(text)
     if only := _SCALE_ONLY.fullmatch(compact):
@@ -141,6 +137,7 @@ def amount_labels(text: str) -> tuple[str, ...]:
 _RATE = r"(?:[%％‰‱倍]|百分比|百分数|千分比|万分比|个百分点|百分点|基点|pct|bps?)"
 _RATE_HEAD = r"(?:(?:比例)?单位[:：为是=]?)"
 _RATE_ONLY = re.compile(rf"[（(]?{_RATE_HEAD}?({_RATE})[）)]?", re.I)
+_RATE_IN_PARENS = re.compile(rf"[（(]{_RATE_HEAD}?{_RATE}[）)]", re.I)
 _RATE_LABEL = re.compile(rf"(?:[（(]{_RATE_HEAD}?|{_RATE_HEAD})({_RATE})", re.I)
 _RATE_PREFIX = re.compile(r"([-−－–负+](?:\s*的)?\s*)?([百千万])\s*分\s*之\s*$")
 _RATE_CHANGE = re.compile(rf"[（(]{_RATE_HEAD}?{_RATE}[）)]|[百千万]分之", re.I)
@@ -149,6 +146,11 @@ _RATE_CONFLICT = re.compile(
     r"|(?:[%％‰‱][、/／或]|[、/／或][%％‰‱])"
 )
 _SYMBOLS = {"百分比": "%", "百分数": "%", "千分比": "‰", "万分比": "‱"}
+
+
+def parenthetical_unit(text: str, at: int) -> bool:
+    after = normalize_unit(text[at:at + 32])
+    return bool(_AMOUNT_IN_PARENS.match(after) or _RATE_IN_PARENS.match(after))
 
 
 def ratio_heading(text: str) -> bool:

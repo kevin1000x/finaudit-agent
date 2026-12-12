@@ -37,28 +37,71 @@ from dataclasses import dataclass, field
 from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
 from .periods import _PERIOD, sub_annual_period
-from .qualifiers import denominator_conflict, period_marker, separate_scope
+from .qualifiers import denominator_conflict, is_display_note, period_marker, separate_scope
 from .quantities import (
-    AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_heading, currency_prefix, parenthetical_amount,
-    ratio_prefix,
+    AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_heading, currency_prefix,
+    parenthetical_unit, ratio_heading, ratio_labels, ratio_prefix,
 )
 
 __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
 
 #: 六位股票代码。四位的年份不会误命中。
 _ENTITY = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+# 交易所缩写必须是独立代码的一部分，不能把 CASH.600519 中的 SH 当成沪市。
+_DOTTED_CODE = re.compile(r"(?<![a-zａ-ｚ\d_])(?:SH|SZ|BJ)\.\d{6}(?![a-zａ-ｚ\d_])", re.I)
 # 在问答和声明的数字遮罩中共用。保留匹配的原始位置，避免挖掉数字后偏移。
 _QUANTITY = re.compile(r"\s*" + HEADING_UNIT, re.IGNORECASE)
 
 
-def amount_tail(text: str, registry) -> bool:
-    """仅在已登记金额指标紧跟六位整数时，允许使用表头的金额单位消歧。"""
-    tail = re.search(r"(?<![\d.．,])\d{6}$", text)
-    if not tail:
-        return False
-    before = text[:tail.start()].rstrip(" 为是约:：=正负+-−－")
-    return any(key in AMOUNT_METRICS and before.endswith(alias)
-               for alias, key in registry.by_alias.items())
+_CONNECTORS = " \t为是约达:：=正负+-−－"
+_VALUE_SUFFIX = re.compile(r"\s*(?:左右|附近|上下|以[上下内外]|吗|整)")
+_VALUE_NOTE = re.compile(r"\s*[（(]([^（）()]+)[）)]")
+_VALUE_END = re.compile(r"\s*(?:[.．。！？?!]\s*)?$")
+
+
+def _ends_quantity(text: str, end: int) -> bool:
+    """仅越过完整的数值说明。公司括注、交易所后缀或后置年度仍可标明代码。"""
+    if suffix := _VALUE_SUFFIX.match(text, end):
+        end = suffix.end()
+    while note := _VALUE_NOTE.match(text, end):
+        parts = re.split(r"[,，、]", "".join(note[1].split()))
+        if any(part in {"公司", "本公司", "该公司"} or not is_display_note(part) for part in parts):
+            return False
+        end = note.end()
+    return bool(_VALUE_END.match(text, end))
+
+
+def _before_number(text: str, registry) -> tuple[str | None, bool]:
+    """数值前的登记指标及其直接标注。只跨过量词和连接词，不跳过公司名、代码或期间。"""
+    before = text.rstrip(_CONNECTORS).removesuffix("达到").rstrip(_CONNECTORS)
+    for alias, key in registry.by_alias.items():
+        _, name, gap = before.rpartition(alias)
+        if not name:
+            continue
+        if not gap:
+            return key, False
+        label = gap.lstrip(_CONNECTORS)
+        if label.startswith(("（", "(", "单位", "金额单位", "比例单位", "币种")) and (
+            currency_heading(label) or ratio_heading(label)
+        ):
+            return key, True
+    return None, False
+
+
+def _column_kind(metric: str | None) -> str | None:
+    if not metric or metric.endswith("_turnover_days"):
+        return None
+    return "amount" if metric in AMOUNT_METRICS else "ratio"
+
+
+def quantity_tail(text: str, registry) -> str | None:
+    """仅在登记指标紧跟六位整数时使用列标题消歧，行内已有单位的无需再加。"""
+    for tail in _ENTITY.finditer(text):
+        if _ends_quantity(text, tail.end()):
+            metric, labelled = _before_number(text[:tail.start()], registry)
+            if not labelled:
+                return _column_kind(metric)
+    return None
 
 
 def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
@@ -69,7 +112,7 @@ def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
         if ratio_prefix(text, start):
             continue
         # 小数、千分位与币种标记。逗号也可能分隔两家公司，不能一律排除。
-        if start and text[start - 1] in ".．":
+        if start and text[start - 1] in ".．" and not _DOTTED_CODE.match(text, max(0, start - 3)):
             continue
         if start and currency_prefix(text, start):
             # 问答会把换行折叠为空格。完整表头后紧跟「代码 年度」时，币种不修饰代码。
@@ -81,11 +124,16 @@ def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
             continue
         if _QUANTITY.match(text, end):
             continue
-        if start and not text[:start].rstrip().endswith(("代码", "代号")) and parenthetical_amount(text, end):
-            if registry is None or amount_tail(text[:end], registry):
+        if start and not text[:start].rstrip().endswith(("代码", "代号")) and parenthetical_unit(text, end):
+            if registry is None or _before_number(text[:start], registry)[0]:
                 continue
-        if end == len(text) and registry is not None and amount_tail(text, registry) and amount_labels(text):
-            continue
+        # 不吞「毛利率（%）600519 2023年」或「…600519与600309」等后置代码。
+        if registry is not None and _ends_quantity(text, end):
+            key, labelled = _before_number(text[:start], registry)
+            kind = _column_kind(key)
+            if (labelled or (kind == "amount" and amount_labels(text))
+                    or (kind == "ratio" and ratio_labels(text))):
+                continue
         matches.append(match)
     return matches
 

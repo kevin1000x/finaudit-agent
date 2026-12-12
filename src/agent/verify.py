@@ -42,7 +42,9 @@ from semantic_layer.explain import wrap
 
 from .answer import Answer, answer_question, refusal_reason, render_answer
 from .periods import mask_annual_dates
-from .qualifiers import PERIOD_WORDS, heading_basis, period_marker, separate_scope
+from .qualifiers import (
+    PERIOD_WORDS, annotation_parts, heading_basis, is_basis_note, period_marker, separate_scope, source_name_conflict,
+)
 from .quantities import (
     AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, UNIT_PATTERN,
     UnitHeading, amount_labels, comparison_text, compound_amount, compound_ratio, currency_heading, foreign_currency,
@@ -58,7 +60,7 @@ from .intent import (
     _match_alias,
     _match_entities,
     _mentions,
-    amount_tail,
+    quantity_tail,
     entity_codes,
     explicit_entities,
     sub_annual_period,
@@ -528,18 +530,6 @@ _SUBJECTLESS_WORDS = tuple(
 )
 
 
-def _annotations(text: str):
-    """仅拆括号内的列举。括号外的逗号可能是有效的金额千分位。"""
-    depth = 0
-    for token in re.finditer(r"[（）()]|[^（）()]+", text):
-        if token[0] in "（(":
-            depth += 1
-        elif token[0] in "）)":
-            depth = max(depth - 1, 0)
-        elif depth:
-            yield from re.split(r"[,，、]", token[0])
-
-
 def _subject_written(seg: str, registry) -> str | None:
     """指标前或指标后的括注是否写了无法识别的主体。是就返回那截原文。
 
@@ -564,14 +554,9 @@ def _subject_written(seg: str, registry) -> str | None:
     if not 说法:
         return None
     suffix = re.sub(r"[^（）()]", " ", seg[:锚]) + seg[锚 + len(说法):]
-    for note in _annotations(suffix):
+    for note in annotation_parts(suffix):
         part = "".join(note.split())
-        if not part or currency_heading(part) or ratio_heading(part) or part in {
-            "合并口径", "合并报表", "合并财务报表", "合并报表口径", "合并口径下",
-            "年报", "本次年度报告", "报告期末", "本报告期", "本报告期末", "年末", "本年末", "无变动",
-        }:
-            continue
-        if "分母" in part and heading_basis(part, registry) == part and part != "分母":
+        if not part or is_basis_note(part, registry):
             continue
         if unknown := _unrecognized_subject(part):
             return unknown
@@ -840,11 +825,14 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     segments = split_segments(normalized)
 
     # `D-041` §1 的判据：整段里有没有一个没被主体 / 期间消耗掉的数值。
-    seen_label = False
+    seen_labels = set()
     for seg in segments:
-        if numbers_in(seg, registry) or (seen_label and amount_tail(seg, registry)):
+        if numbers_in(seg, registry) or (seen_labels and quantity_tail(seg, registry) in seen_labels):
             break
-        seen_label = seen_label or bool(amount_labels(seg))
+        if amount_labels(seg):
+            seen_labels.add("amount")
+        if ratio_heading(seg):
+            seen_labels.add("ratio")
     else:
         return VerifyReport(
             text=normalized,
@@ -869,10 +857,13 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     问过 = 0
 
     for seg in segments:
-        # 只有金额指标后的六位整数需要把标题带回题面，保证断句与问答按同一规则识别代码。
+        # 只有登记指标后的六位整数需要把标题带回题面，保证断句与问答按同一规则识别代码。
         unit_prefix = ""
-        if heading.units and amount_tail(seg, registry):
+        kind = quantity_tail(seg, registry) if heading.units or heading.ratios else None
+        if kind == "amount" and heading.units:
             unit_prefix = f"（金额单位：{heading.units[0]}）"
+        elif kind == "ratio" and heading.ratios:
+            unit_prefix = f"（比例单位：{heading.ratios[0]}）"
         qualified = unit_prefix + seg
         找到 = numbers_in(qualified, registry)
         stated = _as_stated(找到[0]) if 找到 else None
@@ -912,6 +903,15 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             # 不能只保存代码。下一句可能切换年度，届时同码记录来自另一份文件。
             names = getattr(source, "entity_names", None) or {}
             ctx_names = tuple(dict.fromkeys(name for _, name in _mentions(seg, names)))
+            if "（" in seg or "(" in seg:
+                # 标题、缺年度等情形都可能在选取年报前结束。这里先检查公司与代码，
+                # 即使年份只在下一行出现，也不能把标题中的代码直接传给下一行。
+                natures = getattr(source, "entity_natures", None) or {}
+                known = {name for name, code in names.items() if code == own_e and natures.get(name) == "real"}
+                if known:
+                    alias, _ = _match_alias(registry, seg)
+                    if unknown := source_name_conflict(seg, own_e, known, alias, registry):
+                        下一主体 = _Blocked(f"前文的「{unknown}」与登记主体无法核对，请重新写明公司")
         elif 生主体:
             下一主体 = _Blocked(
                 "前面最近一次写主体的那句话写的是「" + 生主体 + "」，"
@@ -1005,16 +1005,22 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         for 限定 in dict.fromkeys(口径限定 + 期间限定):
             前缀 += "（" + 限定 + "）"
             承.append("前文限定「" + 限定 + "」")
-        asked = 前缀 + (qualified if heading.units else seg)
+        # 标题可能已因换主体或年度失效。尤其当金额恰好等于新公司的代码时，
+        # 不得在去掉旧单位后又拿该数字作无单位的等值比较。
+        dropped_unit = bool(unit_prefix and not (heading.units or heading.ratios))
+        asked = 前缀 + (seg if dropped_unit else qualified)
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
         stated, unit_conflict, inherited_units = _apply_units(
             stated, 找到[0], seg, qualified, heading, answer.metric_id or "",
         )
+        unit_conflict = unit_conflict or dropped_unit
         承.extend("前文限定「" + unit + "」" for unit in inherited_units)
         inherited = "、".join(承) + " 承自前一句" if 承 else None
         问过 += 1
 
-        if answer.refused and 口径限定:
+        if answer.refused and answer.refusal.get("source") == "answer:主体标注":
+            下一主体 = _Blocked("前一句的公司标注与登记主体无法核对，请重新写明公司")
+        elif answer.refused and 口径限定:
             下一主体 = 下一期间 = _Blocked("前面的口径限定尚未确认，请同时写明主体和期间")
         elif 期间限定:
             # 一年中的季度只影响期间，下一句写明年度仍可以沿用同一家公司。

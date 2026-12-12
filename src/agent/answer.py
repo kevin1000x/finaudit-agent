@@ -69,6 +69,7 @@ from semantic_layer.resolve import (
 
 from .gate import GateRequest, execute, pre_execute
 from .intent import Intent, _mentions, parse_intent
+from .qualifiers import source_name_conflict
 from .periods import CLOSING_DATE, YEAR_SPAN, column_is_partial
 
 __all__ = [
@@ -798,6 +799,20 @@ def answer_question(
         names = getattr(source, "entity_names", {})
         source = source.at(intent.entity, intent.period)
         base["data_source"] = source.batch_id
+        if isinstance(source, FixtureSource) and source.found and source.is_real:
+            unknown = source_name_conflict(
+                intent.question, intent.entity, source.entity_names, intent.matched_alias, registry,
+            )
+            if unknown:
+                return _refused(
+                    intent, digest,
+                    Refusal(
+                        RefusalCode.UNAVAILABLE,
+                        f"所选年报不能确认「{unknown}」与 {intent.entity} 是同一主体。请核对公司和代码。",
+                        metric_id=intent.metric_id, source="answer:主体标注",
+                    ),
+                    dict(base), "not_reached",
+                )
         # 合表只负责找代码。文件甲登记的名字不能借文件乙同码的行核查。
         if isinstance(source, FixtureSource) and source.found and any(
             source.entity_names.get(name) != intent.entity for _, name in _mentions(intent.question, names)

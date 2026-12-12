@@ -6,6 +6,7 @@ import re
 
 from extractor.formula import BinOp, Ref, parse_formula
 from semantic_layer.definition import MetricDefinition
+from .quantities import currency_heading, foreign_currency, ratio_heading
 
 
 # 相对时间可能与年报年份同时出现。「2023 年报披露的上年」不可取 2023 年本期列。
@@ -30,6 +31,11 @@ _NOT_RELATIVE = re.compile(
     r"[本此首]次(?=年度?报|期间费用)|口径下(?=年[末度报]|期末|期间费用)|当前(?=期末)"
 )
 _SCOPE = re.compile(r"母公司|子公司|单体|个别(?:财务)?报表|非合并|未合并|不合并")
+_PEERS = re.compile(
+    r"(?:同行业?|同业|行业|业内|板块|可比公司)(?:"
+    r"(?:的)?(?:加权)?(?:平均(?:值|水平)?|均值|中位数?|整体)"
+    r"|[\u4e00-\u9fff]{1,12}(?:均值|中位数))"
+)
 _ATTRIBUTION = re.compile(r"归属(?:于)?母公司(?:所有者|股东)?")
 _BASIS_MARKER = re.compile(r"分母|营业总收入")
 
@@ -41,8 +47,86 @@ def period_marker(text: str) -> str | None:
 
 def separate_scope(text: str) -> str | None:
     """「归属于母公司股东」限定利润归属，不指向母公司单体报表。"""
-    match = _SCOPE.search(_ATTRIBUTION.sub("", "".join(text.split())))
+    compact = _ATTRIBUTION.sub("", "".join(text.split()))
+    match = _SCOPE.search(compact) or _PEERS.search(compact)
     return match.group() if match else None
+
+
+# 程序可以按代码定位到一份年报，但不能据此确认题面中附带的另一家公司。
+# 仅核对明确成对的代码与名称、题面括注。不把提问的整段前缀当作名称。
+_LETTER = r"[A-Za-zＡ-Ｚａ-ｚ\u4e00-\u9fff]"
+_PAIR = re.compile(
+    rf"(?<!{_LETTER})({_LETTER}{{2,}})\s*[（(]\s*(?:(?:股票|证券)?代码\s*[:：]?\s*)?"
+    r"(?:(?:SH|SZ|BJ)\.?\s*)?(\d{6})(?:\.(?:SH|SZ|BJ))?\s*(?=[）)，,])", re.I,
+)
+_NAME_NOTE = re.compile(rf"{_LETTER}{{2,}}")
+_PROMPT = re.compile(r"^(?:请问|请|帮我|查询|核对|核查|分析|关于|年)+")
+_DISCLOSURE = re.compile(
+    r"(?:本年末|本期末|期末|年末|本年度|本年|本期|报告期末|本报告期末)(?:实际)?(?:余额|数|值)?"
+    r"|合并(?:财务)?报表数据|年报披露|归母|综合"
+)
+_ANNUAL_NOTES = {
+    "合并", "合并口径", "合并报表", "合并财务报表", "合并报表口径", "合并口径下",
+    "年报", "本次年度报告", "报告期末", "本报告期", "本报告期末", "年末", "本年末",
+    "报告期", "报告期内", "本年度", "本年", "本期", "当期", "本期数", "期末", "全年",
+    "本公司", "该公司", "公司", "无变动", "合并范围变动后", "没有明显变化",
+    "约数", "四舍五入",
+}
+
+
+def is_display_note(part: str) -> bool:
+    """只接受完整的报表口径或数值展示说明，不能包含公司、代码、期间切换。"""
+    return part in _ANNUAL_NOTES or bool(_DISCLOSURE.fullmatch(part) or _ATTRIBUTION.fullmatch(part))
+
+
+def is_basis_note(part: str, registry) -> bool:
+    """只有完整括注与已知限定一致时才跳过主体核对。"""
+    return (
+        is_display_note(part) or part in registry.by_alias or currency_heading(part) or ratio_heading(part)
+        or foreign_currency(f"（{part}）") is not None
+        or (part.endswith("汇率稳定") and currency_heading(part.removesuffix("汇率稳定")))
+        or ("分母" in part and part != "分母" and heading_basis(part, registry) == part)
+    )
+
+
+def annotation_parts(text: str):
+    """仅拆括号内的列举。括号外的逗号可能是有效的金额千分位。"""
+    depth = 0
+    for token in re.finditer(r"[（）()]|[^（）()]+", text):
+        if token[0] in "（(":
+            depth += 1
+        elif token[0] in "）)":
+            depth = max(depth - 1, 0)
+        elif depth:
+            yield from re.split(r"[,，、；;]", token[0])
+
+
+def source_name_conflict(text, code, names, alias, registry) -> str | None:
+    """题面中无法从所选年报确认的并列名称。只在选中真实年报后调用。"""
+    if not ("（" in text or "(" in text):
+        return None
+    for name, claimed in _PAIR.findall(text):
+        if claimed != code:
+            continue
+        name = _PROMPT.sub("", name)
+        if name and name not in {"股票代码", "证券代码", "代码", "公司", "本公司", "该公司", alias} and name not in names:
+            return name
+    for note in annotation_parts(text):
+        part = "".join(note.split())
+        if is_basis_note(part, registry) or period_marker(part) or "分母" in part:
+            continue
+        part = re.sub(r"(?:19|20)\d{2}年度?", "", part)
+        for label in re.split(r"[:：]", part):
+            if label in {
+                "公司名称", "证券简称", "股票简称", "公司简称", "证券代码", "股票代码", "代码",
+                "上海", "深圳", "北京", "单位", "币种", "金额单位", "比例单位",
+            }:
+                continue
+            if not _NAME_NOTE.fullmatch(label) or label in names or label == alias:
+                continue
+            if not is_basis_note(label, registry):
+                return label
+    return None
 
 
 def basis_marker(text: str) -> str | None:
