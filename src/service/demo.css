@@ -88,6 +88,9 @@ textarea::placeholder { color: #67777e; }
 #link .group { margin-top: 10px; }
 #url { flex: 1 1 210px; min-width: 0; }
 #filters button { gap: 6px; border-radius: 20px; font-size: .86rem; }
+#pager { margin-top: 16px; }
+#pager [role="status"] { color: var(--muted); font-size: .86rem; }
+#pager select { min-height: 40px; padding-inline: 10px; font-size: .9rem; }
 [data-kind="CONSISTENT"] { --tone: #08684b; --tint: #e2f6ed; }
 [data-kind="INCONSISTENT"] { --tone: #b33324; --tint: #fff0ed; }
 [data-kind="AMBIGUOUS_BASIS"] { --tone: #88520e; --tint: #fff4db; }
@@ -161,7 +164,8 @@ dialog p { margin: 1rem 0; color: var(--muted); }
   textarea { min-height: 112px; padding: 9px; }
   #count { padding-bottom: 4px; }
   #examples { margin-top: 20px; }
-  .heading button, #filters button { padding-inline: 9px; font-size: .83rem; }
+  .heading button, #filters button, #pager button { padding-inline: 9px; font-size: .83rem; }
+  #pager .group { width: 100%; justify-content: space-between; }
   #evidence { padding: 10px; }
   pre { font-size: .86rem; }
 }

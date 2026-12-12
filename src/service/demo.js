@@ -5,6 +5,7 @@ const verdicts = {
   INCONSISTENT: "不一致", AMBIGUOUS_BASIS: "口径未声明",
   NOT_COVERED: "核不了", NOT_CHECKABLE: "不是可核声明", CONSISTENT: "一致",
 };
+const pageSize = 24;
 let maxBytes;
 let catalog;
 let pending;
@@ -35,7 +36,7 @@ function clearResult() {
   evidenceBar.hidden = true;
   $("link").hidden = $("result").hidden = true;
   $("url").value = "";
-  for (const id of ["page", "filters", "claims", "action", "evidence", "reason", "claim", "inherited", "model"]) {
+  for (const id of ["page", "filters", "pager", "claims", "action", "evidence", "reason", "claim", "inherited", "model"]) {
     $(id).replaceChildren();
   }
   statusLine("");
@@ -322,13 +323,13 @@ function review(report, evidence) {
     }
   }
 
-  function filter(kind) {
-    for (const el of filters.children) el.setAttribute("aria-pressed", String(el.dataset.filter === kind));
+  function renderRows(indices) {
     list.replaceChildren();
-    const priority = kind === "ALL" ? Object.keys(verdicts).find(k => report.counts[k]) : kind;
-    const first = claims.findIndex(claim => claim.verdict === priority);
-    claims.forEach((claim, index) => {
-      if (kind !== "ALL" && claim.verdict !== kind) return;
+    // 沿用短报告的优先级，只在当前页里挑第一条需要复核的声明。
+    const priority = Object.keys(verdicts).find(k => indices.some(i => claims[i].verdict === k));
+    const first = indices.find(i => claims[i].verdict === priority);
+    for (const index of indices) {
+      const claim = claims[index];
       const button = node("button", "");
       button.setAttribute("aria-controls", "detail");
       button.setAttribute("aria-pressed", "false");
@@ -338,9 +339,50 @@ function review(report, evidence) {
       button.onclick = () => select(index, button, true);
       list.append(button);
       if (index === first) select(index, button, false);
-    });
+    }
     const selected = list.querySelector('[aria-pressed="true"]');
     list.scrollTop = Math.max(0, selected.offsetTop + selected.offsetHeight - list.clientHeight);
+  }
+
+  function filter(kind) {
+    for (const el of filters.children) el.setAttribute("aria-pressed", String(el.dataset.filter === kind));
+    const indices = [];
+    claims.forEach((claim, index) => {
+      if (kind === "ALL" || claim.verdict === kind) indices.push(index);
+    });
+    const pager = $("pager");
+    const pages = Math.ceil(indices.length / pageSize);
+    pager.replaceChildren();
+    pager.hidden = pages <= 1;
+    if (pager.hidden) return renderRows(indices);
+
+    const range = node("span", "");
+    range.setAttribute("role", "status");
+    const controls = node("div", "", "group");
+    const previous = node("button", "上一页");
+    const next = node("button", "下一页");
+    const jump = node("select", "");
+    jump.setAttribute("aria-label", "选择声明页码");
+    for (let i = 1; i <= pages; i++) jump.add(new Option("第 " + i + " 页", i));
+    controls.append(previous, jump, next);
+    pager.append(range, controls);
+
+    function go(page) {
+      const start = (page - 1) * pageSize;
+      const visible = indices.slice(start, start + pageSize);
+      jump.value = page;
+      // 按键翻到首尾页时，按钮即将禁用。焦点留在页码选择框。
+      if (page === 1 && document.activeElement === previous ||
+          page === pages && document.activeElement === next) jump.focus({preventScroll: true});
+      previous.disabled = page === 1;
+      next.disabled = page === pages;
+      range.textContent = `当前显示 ${start + 1}–${start + visible.length} / ${indices.length} 条`;
+      renderRows(visible);
+    }
+    previous.onclick = () => go(Number(jump.value) - 1);
+    next.onclick = () => go(Number(jump.value) + 1);
+    jump.onchange = () => go(Number(jump.value));
+    go(1);
   }
 
   filters.replaceChildren();

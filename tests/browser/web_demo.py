@@ -219,6 +219,79 @@ def check_stream(page, question, response):
     assert "超时" in page.inner_text("#status")
 
 
+def check_pagination(page, posts):
+    """在手机宽度核对原始行号、筛选、键盘、复制与真实服务端报告。"""
+    rows = page.locator("#claims button")
+    pages = page.get_by_role("navigation", name="声明分页")
+    jump = pages.get_by_label("选择声明页码")
+    previous = pages.get_by_role("button", name="上一页")
+    following = pages.get_by_role("button", name="下一页")
+
+    def submit(text, total):
+        page.fill("#text", text)
+        with page.expect_response("**/verify/stream") as reply:
+            page.press("#text", "Control+Enter")
+        data = json.loads(reply.value.body().splitlines()[-1])
+        page.wait_for_selector("#review")
+        assert len(data["report"]["claims"]) == total
+        assert page.locator("#page").text_content() == data["page"]
+        return data
+
+    large = "a;" * 3999 + "1%"  # 恰好 8,000 字节。最后一条拒核，仍有证据。
+    mixed = "盈利能力增强；" * 49 + "贵州茅台2023年毛利率60%"
+    submit(large, 4000)
+    mounted = rows.count()
+    response = submit(mixed, 50)
+    assert (mounted, rows.count()) == (24, 24), (mounted, rows.count())
+    before = len(posts)
+    assert "1–24 / 50" in pages.inner_text() and previous.is_disabled()
+    following.press("Enter")
+    assert rows.first.locator("small").inner_text() == "25" and jump.input_value() == "2"
+    previous.press("Enter")
+    assert jump.evaluate("el => el === document.activeElement")
+    jump.select_option("2")
+    following.press("Enter")
+    assert jump.evaluate("el => el === document.activeElement") and following.is_disabled()
+    assert "49–50 / 50" in pages.inner_text() and rows.count() == 2
+    assert rows.last.get_attribute("aria-pressed") == "true"
+    assert rows.last.locator("small").inner_text() == "50"
+    rows.last.press("Enter")
+    assert page.locator("#detail").evaluate("el => el === document.activeElement")
+    proof = response["evidence"][-1]
+    assert proof and page.locator("#evidence").text_content() == proof
+    page.get_by_role("button", name="复制第 50 条证据").click()
+    page.wait_for_function("async text => (await navigator.clipboard.readText()) === text", arg=proof)
+    page.press("#back", "Enter")
+    assert rows.last.evaluate("el => el === document.activeElement")
+    page.click('[data-filter="NOT_CHECKABLE"]')
+    assert "1–24 / 49" in pages.inner_text() and jump.input_value() == "1"
+    assert page.locator("#evidence").is_hidden() and not page.inner_text("#action")
+    jump.select_option("3")
+    assert rows.count() == 1 and rows.first.locator("small").inner_text() == "49"
+    page.click('[data-filter="INCONSISTENT"]')
+    assert pages.is_hidden() and rows.first.locator("small").inner_text() == "50"
+    assert page.locator("#evidence").text_content() == proof
+    page.click("#copy")
+    page.wait_for_function("async text => (await navigator.clipboard.readText()) === text", arg=response["page"])
+    assert len(posts) == before
+
+    response = submit(large, 4000)
+    assert "1–24 / 4000" in pages.inner_text() and jump.input_value() == "1"
+    assert jump.locator("option").count() == 167
+    before = len(posts)
+    jump.select_option("167")
+    assert "3985–4000 / 4000" in pages.inner_text() and rows.count() == 16
+    assert rows.last.locator("small").inner_text() == "4000"
+    assert "第 4000 条" in page.inner_text("#verdict")
+    assert page.locator("#evidence").text_content() == response["evidence"][-1]
+    assert page.locator("#page").text_content() == response["page"]
+    pages.evaluate("el => el.scrollIntoView()")
+    capture(page, "pagination-phone")
+    assert len(posts) == before
+    page.fill("#text", "新的草稿")
+    assert pages.is_hidden() and not rows.count()
+
+
 def check_replay(page, url, key, posts):
     """复算只填入公开原文，不保留到历史状态或自动提交。"""
     draft = "贵州茅台 2023 年毛利率91.96%，归母净利率50.6%\n复核 + & # = <b>测试</b> 🧾"
@@ -322,6 +395,7 @@ def check(browser, url, key):
     page.click("#submit")
     page.wait_for_selector("#result")
     assert page.locator("#claims button").count() == 5
+    assert page.get_by_role("navigation", name="声明分页").is_hidden()
     assert "待核声明" in page.inner_text("#result-title")
     original = page.locator("#page").text_content()
     assert "不一致" in original
@@ -423,6 +497,7 @@ def check(browser, url, key):
     page.click("#submit")
     page.wait_for_selector("#result")
     assert "0.919649" in page.inner_text("#page")
+    check_pagination(page, posts)
     check_replay(page, url, key, posts)
     check_evidence_binding(page)
     assert not errors
