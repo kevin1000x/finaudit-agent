@@ -1066,9 +1066,13 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         )
         unit_conflict = unit_conflict or dropped_unit
         if dropped_unit:
-            没承.append(f"前文的「{hints[kind]}」仅用于区分六位数与股票代码，未沿用该单位。")
+            没承.append(f"表头已失效或范围未确认，未沿用「{hints[kind]}」换算。")
         承.extend("前文限定「" + unit + "」" for unit in inherited_units)
         inherited = "、".join(承) + " 承自前一句" if 承 else None
+        if unit_prefix and hints[kind] not in inherited_units:
+            # 即使缺主体、未选中指标，问答题面也加了单位前缀。逐条证据要求说明每处改写。
+            note = f"前文的「{hints[kind]}」仅用于区分六位数与股票代码，未沿用该单位换算"
+            inherited = f"{inherited}。{note}" if inherited else note
         问过 += 1
 
         if answer.refused and answer.refusal.get("source") == "answer:主体标注":

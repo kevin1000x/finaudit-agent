@@ -224,3 +224,24 @@ def test_expired_label_is_disclosed_as_a_disambiguator_only():
     item = rows("600309 2019年（单位：百万元）\n600519 2023年营运资金176475")[-1]
     assert item["verdict"] == "NOT_COVERED" and "百万元" in item["reason"]
     assert "未沿用" in item["reason"]
+
+
+@pytest.mark.parametrize("header,statement", [
+    ("600309 2019年（单位：百万元）", "600519 2023年营运资金176475"),
+    ("600309 2019年（单位：%）", "600519 2023年毛利率600519"),
+    ("（单位：百万元）", "营运资金600519"), ("（单位：人民币）", "2023年营运资金600519"),
+    ("宁德时代2023年（单位：美元）", "2023年营运资金600519"),
+    ("600519 2023年（单位：美元）", "600309 2019年营运资金600519"),
+])
+def test_only_using_a_header_to_disambiguate_preserves_indexed_evidence(header, statement):
+    item = rows(f"{header}\n{statement}")[-1]
+    assert item["verdict"] == "NOT_COVERED"
+    assert item["asked"] != statement and item["asked"].endswith(statement)
+    assert item["inherited"] and "仅用于区分" in item["inherited"]
+    assert "未沿用" in item["inherited"]
+
+
+def test_six_digits_with_a_valid_scale_show_the_unit_only_once():
+    item = rows("600519 2023年（单位：百万元）\n营运资金176475")[-1]
+    assert item["verdict"] == "CONSISTENT"
+    assert item["inherited"].count("百万元") == 1 and "未沿用" not in item["inherited"]

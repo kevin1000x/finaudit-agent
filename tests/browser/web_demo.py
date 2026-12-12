@@ -4,6 +4,8 @@
 用 FINAUDIT_SCREENSHOTS 指定截图目录。测试强制关闭外部模型。
 """
 
+from copy import deepcopy
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -83,28 +85,145 @@ def check_download_fallback(page, expected):
     page.evaluate("URL.revokeObjectURL = window.savedRevokeURL; delete window.savedRevokeURL")
 
 
-def check_evidence_binding(page):
-    """用两条计算结果相同、题面不同的真实响应检查索引和回显。"""
-    stream = "**/verify/stream"
+def submit_report(page, text, payload=None, *, wait=True):
+    """捕获真响应后再交给浏览器，避免 Chromium 在下载后丢弃流式响应体。"""
+    recorded = []
 
-    def submit(text, payload=None):
-        recorded = []
+    def respond(route):
+        if payload is None:
+            response = route.fetch()
+            recorded.append(json.loads(response.body().splitlines()[-1]))
+            route.fulfill(response=response)
+        else:
+            route.fulfill(content_type="application/x-ndjson", body=json.dumps(payload) + "\n")
 
-        def respond(route):
-            if payload is None:
-                response = route.fetch()
-                recorded.append(json.loads(response.body().splitlines()[-1]))
-                route.fulfill(response=response)
-            else:
-                route.fulfill(content_type="application/x-ndjson", body=json.dumps(payload) + "\n")
-
-        page.route(stream, respond, times=1)
-        page.fill("#text", text)
-        page.click("#submit")
+    page.route("**/verify/stream", respond, times=1)
+    page.fill("#text", text)
+    page.press("#text", "Control+Enter")
+    if wait:
         page.wait_for_selector("#result:visible, #status.error")
         if payload is None:
             return recorded[0]
 
+
+def check_question_digests(page, submit):
+    """同时替换结构化指纹、单条证据和整份报告中的同一摘要。"""
+    def altered(original, claim=None):
+        result = deepcopy(original)
+        target = result["report"] if claim is None else result["report"]["claims"][claim]
+        old = target["answer"]["question_sha256"]
+        new = target["answer"]["question_sha256"] = "0" * 64
+        result["page"] = result["page"].replace(old, new)
+        if claim is not None:
+            result["evidence"][claim] = result["evidence"][claim].replace(old, new)
+        return result
+
+    question = "\ufeff600519\t2023 年\u0085毛利率是多少？"
+    statement = "600519 2023年毛利率91.96%，归母净利率50.6%，宁德时代毛利率22.9%"
+    refused = submit("不存在\u001f的公司\u001c2023 年\n毛利率是多少？")
+    assert refused["report"]["answer"]["refused"] and page.locator("#page").is_visible()
+    response = submit(question)
+    assert page.locator("#page").is_visible()
+    statements = submit(statement)
+    assert page.locator("#review").is_visible()
+    assert statements["report"]["claims"][1]["inherited"]
+    assert statements["report"]["claims"][2]["answer"]["refused"]
+
+    for width, height in [(1360, 880), (360, 800)]:
+        page.set_viewport_size({"width": width, "height": height})
+        submit(question, altered(response))
+        assert page.locator("#result").is_hidden(), "错误的提问指纹在两处同时出现"
+        assert "提问指纹与题面不符" in page.inner_text("#status.error") and "Web Crypto" not in page.inner_text("#status.error")
+        for i in [1, 2]:
+            wrong = altered(statements, i)
+            submit(statement, wrong)
+            assert page.locator("#review").is_hidden()
+            assert page.locator("#page").text_content() == wrong["page"]
+            assert "完整报告" in page.inner_text("#action")
+            assert not page.locator("#evidence").text_content()
+
+    # 仅有 24 条生成答案。第 25 条虽有数，已超出后端核查上限。
+    page.evaluate("""() => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      window.hashed = [];
+      crypto.subtle.digest = (alg, bytes) => {
+        window.hashed.push(new TextDecoder().decode(bytes));
+        return digest(alg, bytes);
+      };
+    }""")
+    many = "600519 2023年" + "，".join(f"毛利率{i}%" for i in range(25))
+    batch = submit(many)
+    claims = batch["report"]["claims"]
+    assert len(claims) == 25 and claims[-1]["answer"] is None
+    assert page.locator("#review").is_visible()
+    assert sorted(page.evaluate("window.hashed")) == sorted(
+        " ".join(c["answer"]["question"].split()) for c in claims if c["answer"]
+    )
+    # 伪造与第 24 条相同的第 25 个答案及完整附录。不得派发额外摘要任务。
+    oversized = deepcopy(batch)
+    report = oversized["report"]
+    report["claims"][-1] = deepcopy(claims[-2])
+    report["counts"]["NOT_COVERED"] -= 1
+    report["counts"][claims[-2]["verdict"]] += 1
+    snippet = oversized["evidence"][-1] = batch["evidence"][-2]
+    rule = "=" * 68
+    oversized["page"] += f"\n{rule}\n第 25 条的证据链\n{rule}\n{snippet}\n"
+    submit(many, oversized)
+    assert page.locator("#review").is_hidden()
+    assert page.locator("#page").text_content() == oversized["page"]
+    assert page.evaluate("window.hashed.length") == 24
+    page.evaluate("delete crypto.subtle.digest")
+    for missing in [True, False]:
+        page.evaluate("""missing => {
+            crypto.subtle.digest = missing ? undefined : () => Promise.reject(new Error("digest failed"));
+        }""", missing)
+        submit(question, response)
+        assert page.locator("#result").is_hidden() and "Web Crypto" in page.inner_text("#status.error")
+        submit(statement, statements)
+        assert page.locator("#review").is_hidden()
+        assert page.locator("#page").text_content() == statements["page"]
+        page.evaluate("delete crypto.subtle.digest")
+
+    # Web Crypto 不能中止。让旧摘要晚于新报告完成，且计时器不得卡在摘要上。
+    page.evaluate("""() => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      crypto.subtle.digest = (...args) => new Promise(resolve => {
+        window.releaseDigest = async () => resolve(await digest(...args));
+      });
+    }""")
+    submit(question, response, wait=False)
+    page.wait_for_function("() => !!window.releaseDigest", timeout=3000)
+    assert page.locator("#result").is_hidden() and page.locator("#submit").is_disabled()
+    page.evaluate("delete crypto.subtle.digest")
+    submit(statement, statements)
+    page.evaluate("""async () => {
+      await window.releaseDigest();
+      delete window.releaseDigest;
+      await new Promise(requestAnimationFrame);
+    }""")
+    page.wait_for_function("() => !document.querySelector('#submit').disabled")
+    assert page.locator("#review").is_visible() and page.locator("#page").text_content() == statements["page"]
+
+    page.evaluate("""() => {
+      window.savedTimer = window.setTimeout;
+      window.setTimeout = (callback, ms, ...args) => {
+        if (ms === 30000) window.expireDigest = callback;
+        return window.savedTimer(callback, ms, ...args);
+      };
+      crypto.subtle.digest = () => new Promise(() => { window.digestHeld = true; });
+    }""")
+    submit(question, response, wait=False)
+    page.wait_for_function("() => window.digestHeld && !!window.expireDigest", timeout=3000)
+    page.evaluate("() => { window.expireDigest(); window.setTimeout = window.savedTimer; delete crypto.subtle.digest; }")
+    page.wait_for_selector("#status.error", timeout=3000)
+    assert "超时" in page.inner_text("#status") and page.locator("#submit").is_enabled()
+    assert page.locator("#result").is_hidden()
+
+
+def check_evidence_binding(page):
+    """用两条计算结果相同、题面不同的真实响应检查索引和回显。"""
+    submit = partial(submit_report, page)
+    check_question_digests(page, submit)
     text = "\ufeff\n贵州茅台\t2023 年毛利率 91.96%\u2028贵州茅台 2023 年毛利率 60%。"
     original = submit(text)
     report = original["report"]
@@ -368,10 +487,7 @@ def check_pagination(page, posts):
     following = pages.get_by_role("button", name="下一页")
 
     def submit(text, total):
-        page.fill("#text", text)
-        with page.expect_response("**/verify/stream") as reply:
-            page.press("#text", "Control+Enter")
-        data = json.loads(reply.value.body().splitlines()[-1])
+        data = submit_report(page, text)
         page.wait_for_selector("#review")
         assert len(data["report"]["claims"]) == total
         assert page.locator("#page").text_content() == data["page"]

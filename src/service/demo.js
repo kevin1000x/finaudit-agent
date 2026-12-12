@@ -6,6 +6,8 @@ const verdicts = {
   NOT_COVERED: "核不了", NOT_CHECKABLE: "不是可核声明", CONSISTENT: "一致",
 };
 const pageSize = 24;
+const maxCheckedClaims = 24;  // verify.MAX_CHECKABLE_CLAIMS
+const maxQuestionBytes = 32 * 1024;  // 题面可能比输入多出前文限定和主体。
 let maxBytes;
 let catalog;
 let hasMetricDetails = false;
@@ -171,6 +173,11 @@ async function coverage(event) {
   }
 }
 
+async function sha256(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
 // 只请求登记 ID。正文来自同一份口径，核对目录版本和完整原文后再展示。
 async function readMetric({id, name, aliases, version}, signal) {
   const invalid = new Error("指标口径不完整或版本已变更，请刷新后再试。");
@@ -189,9 +196,8 @@ async function readMetric({id, name, aliases, version}, signal) {
       aliases.some((alias, i) => data.aliases[i] !== alias) ||
       typeof data.page !== "string" || !data.page.startsWith(heading) ||
       !present(data.page.split(section)[1]) || typeof data.page_sha256 !== "string") throw invalid;
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data.page));
+  const hex = await sha256(new TextEncoder().encode(data.page));
   signal.throwIfAborted();
-  const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
   if (data.page_sha256 !== hex) throw invalid;
   return data.page;
 }
@@ -326,6 +332,10 @@ function validAnswer(answer) {
     typeof ev.execution_hash === "string" && /^[0-9a-f]{64}$/.test(ev.execution_hash);
 }
 
+function normalizedQuestion(text) {
+  return text.split(/[\p{White_Space}\u001c-\u001f]+/u).filter(Boolean).join(" ");
+}
+
 // 同一公司年度同一指标的执行指纹可以相同，还要核对题面和附录中的提问指纹。
 function matchesAnswer(answer, asked, page) {
   function matches(label, value) {
@@ -334,9 +344,41 @@ function matchesAnswer(answer, asked, page) {
     const at = page.indexOf(heading);
     return at >= 0 && at === page.lastIndexOf(heading) && page.startsWith(value + "\n", at + heading.length);
   }
-  return (answer.question === asked || answer.question === asked.replace(/[ \n]+/g, " ")) &&
+  return (answer.question === asked || answer.question === normalizedQuestion(asked)) &&
     matches("这次提问的指纹", answer.question_sha256) &&
     matches("这次执行的指纹", answer.evidence.execution_hash);
+}
+
+// 附录和结构化字段可能同时写错。按 answer_question 的 " ".join(question.split())
+// 从带有承接内容的题面另算摘要。它只核对本次响应内部的一致性，不认证来源。
+// false 表示收到的数据不符，null 表示浏览器无法计算。
+async function questionDigestsMatch(report, signal) {
+  const answers = report.answer ? [report.answer] : [];
+  for (const {answer} of report.claims) {
+    if (answer) answers.push(answer);
+    if (answers.length > maxCheckedClaims) return false;
+  }
+  if (!answers.length) return true;
+  // digest 不接受 AbortSignal。编辑或超时时立即退出，不等待旧摘要。
+  signal.throwIfAborted();
+  let cancel;
+  const cancelled = new Promise(resolve => {
+    cancel = () => resolve(false);
+    signal.addEventListener("abort", cancel, {once: true});
+  });
+  try {
+    if (typeof globalThis.crypto?.subtle?.digest !== "function") return null;
+    const checks = answers.map(async ({question, question_sha256}) => {
+      if (question.length > maxQuestionBytes || /[\ud800-\udfff]/u.test(question)) return false;
+      const bytes = new TextEncoder().encode(normalizedQuestion(question));
+      return bytes.length > 0 && bytes.length <= maxQuestionBytes && await sha256(bytes) === question_sha256;
+    });
+    return await Promise.race([Promise.all(checks).then(results => results.every(Boolean)), cancelled]);
+  } catch {
+    return null;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
 }
 
 function validReport({report, page, model_note}, input) {
@@ -492,10 +534,14 @@ function review(report, evidence) {
   filter("ALL");
 }
 
-function showResult(item, input) {
+async function showResult(item, input, signal) {
   if (!validReport(item, input)) throw new Error("核查报告不完整或与提交内容不符，请重新核查。");
   const question = item.report.read_as === "QUESTION";
-  const indexed = !question && aligned(item);
+  const checked = (question || aligned(item)) && await questionDigestsMatch(item.report, signal);
+  signal.throwIfAborted();
+  if (question && checked === null) throw new Error("无法核对提问指纹，请在支持 Web Crypto 的 HTTPS 或本机页面重试。");
+  if (question && !checked) throw new Error("收到的提问指纹与题面不符，请重新核查。");
+  const indexed = !question && checked;
   $("page").textContent = item.page;
   $("download").onclick = () => downloadReport(item.page);
   $("model").hidden = !item.model_note;
@@ -572,7 +618,7 @@ $("query").onsubmit = async event => {
   try {
     const response = await request("/verify/stream", JSON.stringify({text: input}), signal);
     const item = await readReport(response, signal);
-    if (!signal.aborted) showResult(item, input);
+    await showResult(item, input, signal);
   } catch (error) {
     if (pending !== controller) return;
     if (signal.aborted) statusLine("核查服务响应超时，请重试。", true);

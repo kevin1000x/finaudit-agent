@@ -2,6 +2,7 @@
 
 import io
 import json
+from hashlib import sha256
 from html.parser import HTMLParser
 from http.client import HTTPResponse
 from importlib.util import find_spec
@@ -185,6 +186,32 @@ def test_stream_matches_claims_to_exact_evidence_including_missing_entries():
         snippet = final["evidence"][n]
         assert snippet and snippet in expected["page"]
         assert final["report"]["claims"][n]["answer"]["evidence"]["execution_hash"] in snippet
+
+
+@pytest.mark.parametrize(("text", "canonical"), [
+    ("\ufeff600519\t2023 年\u0085毛利率是多少？", "600519 2023 年 毛利率是多少？"),
+    ("不存在\u001f的公司\u001c2023 年\n毛利率是多少？", "不存在 的公司 2023 年 毛利率是多少？"),
+])
+def test_question_digest_in_the_appendix_covers_the_normalized_question_even_on_refusal(text, canonical):
+    result = json.loads(request("/verify/stream", {"text": text})[2].splitlines()[-1])
+    answer = result["report"]["answer"]
+    expected = sha256(canonical.encode("utf-8")).hexdigest()
+    assert " ".join(answer["question"].split()) == canonical
+    assert answer["question_sha256"] == expected
+    assert "\n      这次提问的指纹\n      ↳ " + expected + "\n" in result["page"]
+
+
+def test_claim_digest_covers_the_inherited_subject_and_period_not_just_the_pasted_value():
+    payload = {"text": "600519 2023年毛利率91.96%，归母净利率50.6%，宁德时代毛利率22.9%"}
+    result = json.loads(request("/verify/stream", payload)[2].splitlines()[-1])
+    _, inherited, refused = result["report"]["claims"]
+    assert inherited["inherited"] and refused["answer"]["refused"]
+    for pos, (claim, question) in enumerate([
+        (inherited, "600519 2023年 归母净利率50.6%"), (refused, "2023年 宁德时代毛利率22.9%"),
+    ], 1):
+        expected = sha256(question.encode("utf-8")).hexdigest()
+        assert claim["answer"]["question_sha256"] == expected
+        assert expected in result["evidence"][pos] and expected in result["page"]
 
 
 def test_stream_question_and_coverage_limit():
