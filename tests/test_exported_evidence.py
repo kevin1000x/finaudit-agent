@@ -111,3 +111,12 @@ def test_missing_warning_needs_both_the_offending_field_and_the_rule(registry):
         page.replace("notes.reporting_period_months != 12", "notes.other != 12"),
     ):
         assert check.check_one("example", broken)
+
+
+@pytest.mark.parametrize(("code", "year", "page"), [("600309", 2019, 169), ("600519", 2023, 120)])
+def test_note_section_page_does_not_claim_to_pinpoint_a_checkbox(code, year, page, registry):
+    source = FixtureSource(ROOT / "data" / "extracted" / f"{code}_{year}.yaml")
+    answer = answer_question(f"{code} {year} 年少数股东权益占比", registry, source=source)
+    rendered = render_answer(answer, registry.definitions[answer.metric_id])
+    assert f"年报第 {page} 页起" in rendered
+    assert "合并范围的变更" in rendered and "后续页" in rendered

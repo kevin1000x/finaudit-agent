@@ -1073,6 +1073,9 @@ def _input_lines(defn, inputs: dict, provenance: dict | None = None) -> list:
             出处 = "年报第 " + str(where["page"]) + " 页"
             if path == "notes.restatement_flag":
                 出处 += "，查找「" + str(where["column_header"]) + "」列"
+            elif path in {"notes.consolidation_scope_change", "notes.business_combination_type"}:
+                # ScopeChangeReading.page 是章节内容的起点，各子项勾选框可能跨页。
+                出处 += "起，见「合并范围的变更」，请一并检查后续页的勾选项。"
             elif where.get("column_header"):
                 出处 += "「" + str(where["column_header"]) + "」列"
             out.extend(wrap(出处, indent="        "))
