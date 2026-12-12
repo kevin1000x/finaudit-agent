@@ -989,3 +989,23 @@ def test_并列的两个数不再被切开各判一次(registry, source):
     )
     assert _verdicts(rep) == [Verdict.NOT_COVERED]
     assert "不止一个数" in rep.claims[0].reason
+
+
+@pytest.mark.parametrize("prefix", ["\ufeff", "\ufeff\n", "  \ufeff\r\n \ufeff\t"])
+def test_pasted_bom_cannot_become_an_extra_claim(monkeypatch, prefix):
+    monkeypatch.setattr(api, "_provider", lambda: None)
+    text = "贵州茅台 2023 年毛利率 91.96%。"
+    status, body = api.verify_endpoint({"text": prefix + text + "\ufeff"})
+    assert status == 200
+    assert body == api.verify_endpoint({"text": text})[1]
+    assert len(body["report"]["claims"]) == 1
+
+
+def test_bom_does_not_join_separate_amounts_or_authorize_blank_input(monkeypatch):
+    monkeypatch.setattr(api, "_provider", lambda: None)
+    assert api.verify_endpoint({"text": " \ufeff \n\ufeff"})[0] == 400
+    text = "600519 2023 年毛利率 9\ufeff1.96%。"
+    assert split_segments(text) == ["600519 2023 年毛利率 9 1.96%"]
+    _, body = api.verify_endpoint({"text": text})
+    assert body["report"]["claims"][0]["verdict"] == "NOT_COVERED"
+    assert api.verify_endpoint({"text": "\ufeff" * api.MAX_VERIFY_BYTES + text})[0] == 400

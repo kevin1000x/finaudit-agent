@@ -362,6 +362,8 @@ _CONTINUATION = re.compile(
 
 
 def _normalize_lines(text: str) -> str:
+    # 复制多段文档时各段可能各带一个 BOM。视作空白，不能把两侧数字拼成一个数。
+    text = text.replace("\ufeff", " ")
     return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
 
 

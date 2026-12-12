@@ -396,7 +396,7 @@ def _verify(payload, progress=None) -> tuple:
     # `D-010` 边界补充：**只收一段话**。不收文件、不收结构化载荷、不落盘。
     # 多给的字段一律不看 —— 不解释、不报错，也不接。
     text = payload.get("text")
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str) or not text.replace("\ufeff", " ").strip():
         return 400, {"detail": "text 要是一个非空字符串"}
     # `surrogatepass` 的理由与 `answer_endpoint` 那一处逐字相同，不重复。
     if len(text.encode("utf-8", "surrogatepass")) > MAX_VERIFY_BYTES:
