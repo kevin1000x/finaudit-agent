@@ -38,6 +38,8 @@ function clearResult() {
   copySequence++;
   copyEvidence.onclick = null;
   $("download").onclick = null;
+  $("claimSearch").value = $("matches").textContent = "";
+  $("claimSearch").oninput = $("claimSearch").onkeydown = $("clearSearch").onclick = null;
   evidenceBar.hidden = true;
   $("link").hidden = $("result").hidden = true;
   $("url").value = "";
@@ -433,6 +435,15 @@ function review(report, evidence) {
   const claims = report.claims;
   const filters = $("filters");
   const list = $("claims");
+  const search = $("claimSearch");
+  const clear = $("clearSearch");
+  let current = "ALL";
+  function normalize(text) {
+    return text.normalize("NFKC").replace(/[\p{White_Space}\uFEFF]/gu, "").toLowerCase();
+  }
+  const searchable = claims.length > pageSize;
+  const texts = searchable ? claims.map(claim => normalize(claim.text)) : [];
+
   function synthetic(claim) {
     // 与 render_answer 同源，不能用公司简称或金额推断数据性质。
     return claim.answer?.evidence.data_source?.startsWith("fixture:");
@@ -462,6 +473,13 @@ function review(report, evidence) {
 
   function renderRows(indices) {
     list.replaceChildren();
+    list.parentElement.hidden = !indices.length;
+    if (!indices.length) {
+      copySequence++;
+      copyEvidence.onclick = null;
+      for (const id of ["action", "verdict", "claim", "inherited", "reason", "evidence"]) $(id).replaceChildren();
+      return;
+    }
     // 沿用短报告的优先级，只在当前页里挑第一条需要复核的声明。
     const priority = Object.keys(verdicts).find(k => indices.some(i => claims[i].verdict === k));
     const first = indices.find(i => claims[i].verdict === priority);
@@ -482,11 +500,27 @@ function review(report, evidence) {
   }
 
   function filter(kind) {
-    for (const el of filters.children) el.setAttribute("aria-pressed", String(el.dataset.filter === kind));
+    current = kind;
+    const keyword = normalize(search.value);
+    clear.disabled = !search.value;
     const indices = [];
+    const counts = {ALL: 0};
     claims.forEach((claim, index) => {
+      if (keyword && !texts[index].includes(keyword)) return;
+      counts.ALL++;
+      counts[claim.verdict] = (counts[claim.verdict] || 0) + 1;
       if (kind === "ALL" || claim.verdict === kind) indices.push(index);
     });
+    for (const el of filters.children) {
+      const key = el.dataset.filter;
+      const count = counts[key] || 0;
+      el.setAttribute("aria-pressed", String(key === kind));
+      el.textContent = (verdicts[key] || "全部") + " " + count;
+      el.disabled = key !== "ALL" && !count;
+    }
+    $("matches").textContent = !keyword ? "" : !indices.length
+      ? "没有符合当前条件的声明，请更换关键词或判定。"
+      : "匹配原文 " + counts.ALL + " 条，当前筛选 " + indices.length + " 条";
     const pager = $("pager");
     const pages = Math.ceil(indices.length / pageSize);
     pager.replaceChildren();
@@ -522,11 +556,24 @@ function review(report, evidence) {
     go(1);
   }
 
+  $("lookup").hidden = !searchable;
+  if (searchable) {
+    search.oninput = () => filter(current);
+    clear.onclick = () => {
+      search.value = "";
+      filter(current);
+      search.focus();
+    };
+    search.onkeydown = event => {
+      if (!event.isComposing && event.key === "Escape") {
+        event.preventDefault();
+        clear.click();
+      }
+    };
+  }
   filters.replaceChildren();
-  for (const [kind, title] of Object.entries({ALL: "全部", ...verdicts})) {
-    const count = kind === "ALL" ? claims.length : report.counts[kind];
-    const button = node("button", title + " " + count);
-    button.disabled = !count;
+  for (const kind of ["ALL", ...Object.keys(verdicts)]) {
+    const button = node("button", "");
     button.dataset.filter = button.dataset.kind = kind;
     button.onclick = () => filter(kind);
     filters.append(button);

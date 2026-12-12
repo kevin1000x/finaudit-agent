@@ -478,6 +478,67 @@ def check_metric_details(page, posts):
     assert len(posts) == before and page.input_value("#text") == current
 
 
+def check_claim_search(page):
+    """只查原始声明。无匹配时不保留旧证据或活动的单条复制入口。"""
+    search = page.get_by_role("searchbox", name="查找声明原文")
+    clear = page.get_by_role("button", name="清除查找")
+    pager = page.get_by_role("navigation", name="声明分页")
+    jump = pager.get_by_label("选择声明页码")
+    rows = page.locator("#claims button")
+    text = "披露ROA变化；" * 24 + "盈利能力增强；" + "ＲＯＡ变化；" * 2 + "贵州茅台2023年毛利率60%"
+    submit_report(page, "盈利能力增强；" * 23 + "贵州茅台2023年毛利率60%")
+    assert not search.count()
+    data = submit_report(page, text)
+    assert len(data["report"]["claims"]) == 28 and search.is_visible()
+    assert not search.input_value() and clear.is_disabled()
+    requests = []
+    def record(req):
+        requests.append(req)
+
+    page.on("request", record)
+    jump.select_option("2")
+    search.fill("r\u0085ｏ\ufeff A")
+    assert search.evaluate("el => document.activeElement === el")
+    assert "1–24 / 26" in pager.inner_text() and jump.input_value() == "1"
+    assert "全部 26" in page.inner_text("#filters")
+    assert "不是可核声明 26" in page.inner_text("#filters")
+    jump.select_option("2")
+    assert rows.count() == 2 and rows.first.locator("small").inner_text() == "26"
+    search.press("Escape")
+    assert not search.input_value() and jump.input_value() == "1"
+    page.click('[data-filter="INCONSISTENT"]')
+    search.fill("ｒｏａ")
+    assert "没有" in page.inner_text("#matches") and not rows.count()
+    assert page.locator("#detail").is_hidden() and not page.locator("#evidence").text_content()
+    assert "全部 26" in page.inner_text("#filters") and "不一致 0" in page.inner_text("#filters")
+    search.dispatch_event("keydown", {"key": "Escape", "isComposing": True})
+    assert search.input_value() == "ｒｏａ"
+    clear.click()
+    assert search.evaluate("el => document.activeElement === el")
+    assert rows.count() == 1 and "第 28 条" in page.inner_text("#verdict")
+    search.fill("６０ ％")
+    search.press("Enter")
+    proof = data["evidence"][-1]
+    assert proof and page.locator("#evidence").text_content() == proof
+    page.get_by_role("button", name="复制第 28 条证据").click()
+    page.wait_for_function("async text => (await navigator.clipboard.readText()) === text", arg=proof)
+    page.locator("#result").evaluate("el => el.scrollIntoView()")
+    capture(page, "search-" + str(page.viewport_size["width"]))
+    for term in ("[.*]", "营业成本", "91.96"):
+        search.fill(term)
+        assert "全部 0" in page.inner_text("#filters")
+        assert "没有" in page.inner_text("#matches") and not rows.count()
+    assert page.locator("#page").text_content() == data["page"]
+    page.click("#copy")
+    page.wait_for_function("async text => (await navigator.clipboard.readText()) === text", arg=data["page"])
+    download_report(page, data["page"])
+    page.remove_listener("request", record)
+    assert not [req for req in requests if req.url.startswith(("http:", "https:"))]
+    submit_report(page, text)
+    assert not search.input_value() and rows.count() == 24
+    assert page.locator('[data-filter="ALL"]').get_attribute("aria-pressed") == "true"
+
+
 def check_pagination(page, posts):
     """在手机宽度核对原始行号、筛选、键盘、复制与真实服务端报告。"""
     rows = page.locator("#claims button")
@@ -758,6 +819,10 @@ def check(browser, url, key):
     page.click("#submit")
     page.wait_for_selector("#result")
     assert "0.919649" in page.inner_text("#page")
+    check_claim_search(page)
+    page.set_viewport_size({"width": 1360, "height": 880})
+    check_claim_search(page)
+    page.set_viewport_size({"width": 360, "height": 800})
     check_pagination(page, posts)
     check_replay(page, url, key, posts)
     check_evidence_binding(page)

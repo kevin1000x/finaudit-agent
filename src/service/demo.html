@@ -87,6 +87,12 @@
     <p id="action" role="status"></p>
     <p id="model" hidden></p>
     <section id="review" hidden aria-label="逐条核对">
+      <div id="lookup" class="group" hidden>
+        <label for="claimSearch">查找声明原文</label>
+        <input id="claimSearch" role="searchbox" autocomplete="off" spellcheck="false" aria-controls="claims" placeholder="输入原文关键词">
+        <button id="clearSearch" type="button">清除查找</button>
+        <p id="matches" role="status" aria-atomic="true"></p>
+      </div>
       <div id="filters" class="group" role="group" aria-label="按判定筛选"></div>
       <nav id="pager" class="row" aria-label="声明分页" hidden></nav>
       <div class="split panel">

@@ -101,6 +101,30 @@ def test_assets_do_not_contain_credentials_and_data_requires_token(monkeypatch):
     assert request("/verify/stream", payload, key=key)[0] == 200
 
 
+def test_claim_search_is_a_local_control_separate_from_query_submission():
+    class Fields(HTMLParser):
+        in_form = False
+        local = False
+
+        def handle_starttag(self, tag, attrs):
+            attr = dict(attrs)
+            if tag == "form":
+                self.in_form = True
+            if tag == "input" and attr.get("id") == "claimSearch":
+                assert not self.in_form and "name" not in attr and "form" not in attr
+                assert attr.get("autocomplete") == "off" and attr.get("spellcheck") == "false"
+                assert attr.get("aria-controls") == "claims"
+                self.local = True
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self.in_form = False
+
+    fields = Fields()
+    fields.feed(request("/")[2].decode("utf-8"))
+    assert fields.local
+
+
 def test_report_download_is_an_explicit_local_action_hidden_before_verification():
     class Actions(HTMLParser):
         def __init__(self):

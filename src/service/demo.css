@@ -83,10 +83,13 @@ textarea::placeholder { color: #67777e; }
 .heading h2 { font-size: 1.35rem; }
 .heading small, #verdict small { font-size: .9rem; color: var(--muted); font-weight: 480; }
 #verdict { display: flex; align-items: center; gap: 8px; }
-#link, #model, #filters, #full { margin-top: 16px; }
+#link, #model, #lookup, #filters, #full { margin-top: 16px; }
 #link label, #model { font-size: .9rem; }
 #link .group { margin-top: 10px; }
 #url { flex: 1 1 210px; min-width: 0; }
+#lookup label { font-size: .9rem; }
+#claimSearch { flex: 1 1 190px; min-width: 0; max-width: 360px; padding-block: 6px; }
+#matches { font-size: .86rem; color: var(--muted); }
 #filters button { gap: 6px; border-radius: 20px; font-size: .86rem; }
 #pager { margin-top: 16px; }
 #pager [role="status"] { color: var(--muted); font-size: .86rem; }
@@ -174,6 +177,8 @@ dialog p { margin: 1rem 0; color: var(--muted); }
   .heading button, #filters button, #pager button { padding-inline: 9px; font-size: .83rem; }
   .heading .group { width: 100%; gap: 6px; }
   .heading button { flex: 1; flex-direction: column; gap: 4px; padding-inline: 2px; }
+  #lookup label { flex-basis: 100%; }
+  #claimSearch { flex-basis: 140px; }
   #pager .group { width: 100%; justify-content: space-between; }
   #evidence { padding: 10px; }
   pre { font-size: .86rem; }
