@@ -127,9 +127,16 @@ dialog { width: min(92%, 460px); color: inherit; }
 #picker select { width: 100%; padding: 9px; }
 #picker p { font-size: .85rem; margin-block: 10px; }
 #metrics { display: grid; gap: 8px; max-height: 44dvh; overflow: auto; padding: 4px; }
-#metrics button { justify-content: space-between; text-align: left; }
+#metrics .metric { display: flex; gap: 6px; }
+#metrics .pick { flex: 1; min-width: 0; justify-content: space-between; text-align: left; overflow-wrap: anywhere; }
+#metrics .inspect { color: var(--teal); padding-inline: 9px; font-size: .85rem; }
 #metrics small { color: var(--teal); font-weight: 500; }
 #metrics span { flex-basis: 100%; font-size: .82rem; color: var(--muted); font-weight: 400; }
+#metricName { flex: 1 1 145px; font-size: 1rem; }
+#metricDetail button { font-size: .85rem; }
+#metricPage { max-height: 34dvh; overflow: auto; padding: 12px; border-radius: 8px; background: #f3f6f7; font-size: .86rem; }
+#metricDetail > .row:last-child { margin-top: 12px; }
+#metricStatus.error { color: #a13026; }
 dialog::backdrop { background: #10292a60; }
 dialog p { margin: 1rem 0; color: var(--muted); }
 

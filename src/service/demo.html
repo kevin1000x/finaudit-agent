@@ -137,6 +137,19 @@
   <input id="find" type="text" inputmode="search" autocomplete="off" placeholder="例如毛利率、ROE" autofocus>
   <p id="hint">选择指标会替换输入框中的原文，提交后才会核查。未核验的年报字段无法用于计算。</p>
   <div id="metrics" aria-describedby="hint"></div>
+  <section id="metricDetail" aria-labelledby="metricName" hidden>
+    <div class="row">
+      <h3 id="metricName"></h3>
+      <button id="metricBack" class="plain">返回指标列表</button>
+    </div>
+    <p id="metricStatus" role="status"></p>
+    <pre id="metricPage" tabindex="0" role="region" aria-label="指标口径原文" hidden></pre>
+    <div class="row">
+      <button id="metricRetry" hidden>重新读取口径</button>
+      <button id="metricCopy" hidden>复制指标口径</button>
+      <button id="metricPick" class="primary">填入问题</button>
+    </div>
+  </section>
 </dialog>
 <dialog id="guide" aria-labelledby="guide-title">
   <h2 id="guide-title">核查说明</h2>

@@ -4,6 +4,7 @@
 用 FINAUDIT_SCREENSHOTS 指定截图目录。测试强制关闭外部模型。
 """
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -217,6 +218,82 @@ def check_stream(page, question, response):
     assert page.locator("#result").is_hidden()
     assert page.locator("#submit").is_enabled()
     assert "超时" in page.inner_text("#status")
+
+
+def check_metric_details(page, posts):
+    """只有明确查看口径才读取原文。查看和关闭不得影响草稿。"""
+    current = page.input_value("#text")
+    before = len(posts)
+    calls = []
+    page.on("request", lambda req: calls.append(req) if "/coverage?metric=" in req.url else None)
+    page.click("#catalog")
+    page.fill("#find", "毛利率")
+    show = page.get_by_role("button", name="查看毛利率口径")
+    assert show.count() == 1 and not calls
+    original = page.get_by_role("region", name="指标口径原文")
+    detail = page.locator("#metricDetail")
+    endpoint = page.url + "coverage?metric=gross_profit_margin"
+    with page.expect_response(endpoint) as response:
+        show.press("Enter")
+    data = response.value.json()
+    original.wait_for()
+    assert original.text_content() == data["page"]
+    assert [(req.method, req.url) for req in calls] == [("GET", endpoint)]
+    assert not calls[0].post_data
+    assert page.locator("#picker").evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert original.evaluate("el => el.scrollWidth <= el.clientWidth && el.scrollHeight > el.clientHeight")
+    capture(page, "metric-phone")
+    page.get_by_role("button", name="复制指标口径").press("Enter")
+    page.wait_for_function("async text => (await navigator.clipboard.readText()) === text", arg=data["page"])
+    original.press("Escape")
+    assert detail.is_hidden() and show.evaluate("el => el === document.activeElement")
+    assert page.input_value("#text") == current
+
+    def with_digest(text):
+        return dict(data, page=text, page_sha256=sha256(text.encode()).hexdigest())
+
+    body = data["page"]
+    for status, invalid in [
+        (206, data), (200, dict(data, version=data["version"] + 1)),
+        (200, dict(data, aliases=[])), (200, dict(data, page=body[:-1])),
+        (200, with_digest(body.replace("毛利率", "流动比率", 1))),
+        (200, with_digest(body.replace("也叫：", "另有：", 1))),
+        (200, with_digest(body.split("系统实际执行的表达式")[0] + "系统实际执行的表达式\n  ")),
+    ]:
+        page.route(endpoint, lambda route: route.fulfill(status=status, json=invalid), times=1)
+        show.click()
+        page.get_by_role("button", name="重新读取口径").wait_for()
+        assert original.is_hidden() and not page.text_content("#metricPage")
+        page.get_by_role("button", name="返回指标列表").click()
+
+    # 在异步摘要已算好但尚未返回时切换搜索，再试关闭整个对话框。
+    page.evaluate("""() => {
+      const fetch = window.fetch;
+      window.fetch = (url, init) => {
+        window.detailSignal = init.signal;
+        return fetch(url, init);
+      };
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      crypto.subtle.digest = async (...args) => {
+        const bytes = await digest(...args);
+        return new Promise(resolve => { window.finishDigest = () => resolve(bytes); });
+      };
+      window.restoreDetails = () => { window.fetch = fetch; delete crypto.subtle.digest; };
+    }""")
+    for close in [False, True]:
+        show.click()
+        page.wait_for_function("!!window.finishDigest")
+        if close:
+            page.get_by_role("button", name="关闭", exact=True).click()
+        else:
+            page.fill("#find", "roe")
+        page.wait_for_function("window.detailSignal.aborted")
+        page.evaluate("() => { window.finishDigest(); delete window.finishDigest; }")
+        assert detail.is_hidden() and not page.text_content("#metricPage")
+        if not close:
+            page.fill("#find", "毛利率")
+    page.evaluate("window.restoreDetails()")
+    assert len(posts) == before and page.input_value("#text") == current
 
 
 def check_pagination(page, posts):
@@ -476,9 +553,10 @@ def check(browser, url, key):
     assert "净利率" in page.input_value("#text")
     assert page.locator("#picker").is_hidden()
     before = len(posts)
+    check_metric_details(page, posts)
     page.click("#catalog")
-    page.wait_for_selector("#metrics button")
-    assert page.locator("#metrics button").count() == 20
+    page.wait_for_selector("#metrics .pick")
+    assert page.locator("#metrics .pick").count() == 20
     page.fill("#find", "roo-not-found")
     assert page.locator("#metrics button").count() == 0
     assert "没有" in page.inner_text("#metrics")
@@ -491,7 +569,7 @@ def check(browser, url, key):
     page.select_option("#company", label="贵州茅台 · 600519 · 2023 年")
     page.fill("#find", "毛利率")
     capture(page, "catalog-phone")
-    page.locator("#metrics button").first.click()
+    page.locator("#metrics .pick").first.click()
     assert "贵州茅台 2023 年毛利率是多少" in page.input_value("#text")
     assert len(posts) == before and page.locator("#result").is_hidden()
     page.click("#submit")

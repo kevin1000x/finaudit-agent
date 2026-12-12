@@ -8,6 +8,8 @@ const verdicts = {
 const pageSize = 24;
 let maxBytes;
 let catalog;
+let hasMetricDetails = false;
+let activeMetric;
 let pending;
 let copySequence = 0;
 
@@ -111,6 +113,7 @@ async function request(path, body, signal) {
   });
   signal?.throwIfAborted();
   if (response.status === 401) {
+    if ($("picker").open) $("picker").close();
     $("auth").hidden = false;
     $("coverage").hidden = $("query").hidden = $("examples").hidden = true;
     $("key").focus();
@@ -150,6 +153,7 @@ async function coverage(event) {
       }
     }
     catalog = data.metrics;
+    hasMetricDetails = data.metric_details === true;
     $("catalog").disabled = !$("company").options.length || catalog?.length === 0;
     $("notice").textContent = data.notice;
     $("auth").hidden = true;
@@ -166,14 +170,96 @@ async function coverage(event) {
   }
 }
 
+// 只请求登记 ID。正文来自同一份口径，核对目录版本和完整原文后再展示。
+async function readMetric({id, name, aliases, version}, signal) {
+  const invalid = new Error("指标口径不完整或版本已变更，请刷新后再试。");
+  if (typeof id !== "string" || !/^[a-z][a-z0-9_]{0,127}$/.test(id)) throw invalid;
+  const response = await request("/coverage?metric=" + id, undefined, signal);
+  if (response.status !== 200) {
+    if (response.body) void response.body.cancel().catch(() => {});
+    throw invalid;
+  }
+  const data = await response.json();
+  const heading = `${name}    ${id}    版本 ${version}\n` +
+    (aliases.length ? "也叫：" + aliases.join("、") + "\n" : "");
+  const section = "\n系统实际执行的表达式\n";
+  if (data?.id !== id || data.name !== name || data.version !== version ||
+      !Array.isArray(data.aliases) || data.aliases.length !== aliases.length ||
+      aliases.some((alias, i) => data.aliases[i] !== alias) ||
+      typeof data.page !== "string" || !data.page.startsWith(heading) ||
+      !present(data.page.split(section)[1]) || typeof data.page_sha256 !== "string") throw invalid;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data.page));
+  signal.throwIfAborted();
+  const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  if (data.page_sha256 !== hex) throw invalid;
+  return data.page;
+}
+
+function hideMetric(restoreFocus = false) {
+  if (!activeMetric) return;
+  const {controller, trigger} = activeMetric;
+  activeMetric = null;
+  controller.abort();
+  copySequence++;
+  $("metricDetail").hidden = true;
+  $("metricPage").textContent = $("metricStatus").textContent = "";
+  $("metricPick").onclick = $("metricRetry").onclick = null;
+  $("metrics").hidden = false;
+  if (restoreFocus) trigger.focus();
+}
+
+async function showMetric(metric, trigger, choose) {
+  const controller = new AbortController();
+  activeMetric = {controller, trigger};
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  const status = $("metricStatus");
+  $("metrics").hidden = true;
+  $("metricDetail").hidden = false;
+  $("metricName").textContent = metric.name + " · v" + metric.version;
+  $("metricPick").onclick = choose;
+  $("metricRetry").onclick = () => showMetric(metric, trigger, choose);
+  $("metricPage").hidden = $("metricCopy").hidden = $("metricRetry").hidden = true;
+  status.classList.remove("error");
+  status.textContent = "正在读取指标口径…";
+  $("metricBack").focus();
+  try {
+    const page = await readMetric(metric, controller.signal);
+    if (activeMetric?.controller !== controller || !$("picker").open) return;
+    $("metricPage").textContent = page;
+    $("metricPage").hidden = $("metricCopy").hidden = false;
+    $("metricPage").scrollTop = 0;
+    status.textContent = "";
+  } catch {
+    if (activeMetric?.controller !== controller || !$("picker").open) return;
+    status.textContent = controller.signal.aborted ? "读取口径超时，请重试。" : "未能核实指标口径，请重新读取或刷新页面。";
+    status.classList.add("error");
+    $("metricRetry").hidden = false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+$("metricCopy").onclick = () => copy($("metricPage"), "指标口径", $("metricStatus"));
+$("metricBack").onclick = () => hideMetric(true);
+$("company").onchange = () => hideMetric();
+$("picker").onclose = () => hideMetric();
+$("picker").oncancel = event => {
+  if (!activeMetric) return;
+  event.preventDefault();
+  hideMetric(true);
+};
+
 // 目录仅供选择问法。绝不在打开、搜索或关闭对话框时提交用户输入。
 function renderMetrics(entries) {
+  hideMetric();
   const list = $("metrics");
   const term = $("find").value.trim().toLowerCase();
   list.replaceChildren();
-  for (const {name, id, aliases, version} of entries) {
+  for (const metric of entries) {
+    const {name, id, aliases, version} = metric;
     if (![name, id, ...aliases].some(s => s.toLowerCase().includes(term))) continue;
-    const button = node("button", "");
+    const row = node("div", "", "metric");
+    const button = node("button", "", "pick");
     button.append(node("strong", name), node("small", "v" + version));
     const other = aliases.filter(alias => alias !== name);
     if (other.length) button.append(node("span", other.join(" · ")));
@@ -183,7 +269,15 @@ function renderMetrics(entries) {
       clearResult();
       $("text").focus();
     };
-    list.append(button);
+    row.append(button);
+    if (hasMetricDetails) {
+      const inspect = node("button", "查看口径", "inspect");
+      inspect.setAttribute("aria-label", "查看" + name + "口径");
+      inspect.setAttribute("aria-controls", "metricDetail");
+      inspect.onclick = () => showMetric(metric, inspect, button.onclick);
+      row.append(inspect);
+    }
+    list.append(row);
   }
   if (!list.childElementCount) list.textContent = "没有匹配的指标，请更换关键词。";
   list.scrollTop = 0;
@@ -491,12 +585,12 @@ $("query").onsubmit = async event => {
   }
 };
 
-async function copy(el, label) {
+async function copy(el, label, status = $("action")) {
   const operation = ++copySequence;
   try {
     await navigator.clipboard.writeText(el.value ?? el.textContent);
     if (operation !== copySequence) return;
-    $("action").textContent = "已复制" + label + "。";
+    status.textContent = "已复制" + label + "。";
   } catch {
     if (operation !== copySequence) return;
     if (el === $("url")) el.select();
@@ -504,7 +598,7 @@ async function copy(el, label) {
       if (el === $("page")) $("full").open = true;
       window.getSelection().selectAllChildren(el);
     }
-    $("action").textContent = "无法自动复制。已选中原文，请手动复制。";
+    status.textContent = "无法自动复制。已选中原文，请手动复制。";
   }
 }
 
