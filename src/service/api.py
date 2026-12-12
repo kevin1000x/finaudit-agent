@@ -21,12 +21,15 @@ HTTP 那一层由部署方给 —— 理由见包的 docstring。
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import parse_qs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT / "src") not in sys.path:  # pragma: no cover - 部署环境各不相同
@@ -34,6 +37,7 @@ if str(REPO_ROOT / "src") not in sys.path:  # pragma: no cover - 部署环境各
 
 from agent.answer import answer_question, render_answer  # noqa: E402
 from agent.verify import read_input, render_report  # noqa: E402
+from semantic_layer.explain import render_explanation  # noqa: E402
 from semantic_layer.resolve import Registry  # noqa: E402
 
 from . import coverage as cov  # noqa: E402
@@ -435,16 +439,40 @@ def _verify(payload, progress=None) -> tuple:
     return 200, body
 
 
+def _metric_entry(key, metric) -> dict:
+    return {"id": key, "name": metric.display_name, "version": metric.version,
+            "aliases": list(metric.aliases)}
+
+
 def _metric_catalog() -> list[dict]:
     """列的是已登记口径。是否有足够的已核字段，仍需提交后经取数与执行闸门判断。"""
     registry = _available_registry()
     if registry is None:
         return []
-    return [
-        {"id": key, "name": metric.display_name, "version": metric.version,
-         "aliases": list(metric.aliases)}
-        for key, metric in sorted(registry.definitions.items())
-    ]
+    return [_metric_entry(key, metric) for key, metric in sorted(registry.definitions.items())]
+
+
+def _coverage_http(path: str) -> tuple:
+    """仅支持按登记 ID 查原文的 HTTP 服务声明此能力。旧挂载仍可提供原有清单。"""
+    query = parse_qs(path.partition("?")[2], keep_blank_values=True)
+    if "metric" not in query:
+        status, body = coverage_endpoint()
+        if status == 200 and body.get("metrics"):
+            body = dict(body, metric_details=True)
+        return status, body
+    names = query["metric"]
+    if len(query) != 1 or len(names) != 1 or not re.fullmatch(r"[a-z][a-z0-9_]{0,127}", names[0]):
+        return 400, {"detail": "请指定一个登记指标标识。"}
+    registry = _available_registry()
+    if registry is None:
+        return 503, {"detail": _REGISTRY_DOWN}
+    # 参数只能在同一份注册表中查找，不解析为路径或文件名。
+    key = names[0]
+    metric = registry.definitions.get(key)
+    if metric is None:
+        return 404, {"detail": "未找到该指标，请刷新覆盖清单。"}
+    page = render_explanation(metric, _flags(registry))
+    return 200, dict(_metric_entry(key, metric), page=page, page_sha256=hashlib.sha256(page.encode()).hexdigest())
 
 
 def coverage_endpoint() -> tuple:
@@ -566,7 +594,7 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
             if not self._ok():
                 return
             if self._route() == "/coverage":
-                self._send(*coverage_endpoint())
+                self._send(*_coverage_http(self.path))
             else:
                 self._not_found()
 

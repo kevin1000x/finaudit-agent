@@ -52,10 +52,12 @@ class Demo(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._local():
             return
-        if self.path == "/coverage":
+        if self.path.partition("?")[0] == "/coverage":
             if self._authorized():
-                status, coverage = api.coverage_endpoint()
-                self._json(status, dict(coverage, max_bytes=api.MAX_VERIFY_BYTES))
+                status, body = api._coverage_http(self.path)
+                if "rows" in body:
+                    body = dict(body, max_bytes=api.MAX_VERIFY_BYTES)
+                self._json(status, body)
             return
         if self.path == "/metrics":
             if self._authorized():

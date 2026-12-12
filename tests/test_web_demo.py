@@ -91,7 +91,9 @@ def test_assets_do_not_contain_credentials_and_data_requires_token(monkeypatch):
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
         assert headers["Referrer-Policy"] == "no-referrer"
     assert request("/coverage")[0] == 401
-    assert json.loads(request("/coverage", key=key)[2]) == dict(api.coverage_endpoint()[1], max_bytes=api.MAX_VERIFY_BYTES)
+    assert json.loads(request("/coverage", key=key)[2]) == dict(
+        api.coverage_endpoint()[1], max_bytes=api.MAX_VERIFY_BYTES, metric_details=True,
+    )
     payload = {"text": QUESTION}
     assert request("/verify/stream", payload, key="wrong")[0] == 401
     assert request("/verify/stream", payload, key=key)[0] == 200
@@ -103,6 +105,16 @@ def test_bad_input_never_starts_a_stream():
         assert status in (400, 413)
         assert headers.get_content_type() == "application/json"
         assert json.loads(raw)["detail"]
+
+
+def test_local_catalog_shares_definition_auth_and_exact_output(monkeypatch):
+    monkeypatch.setenv(api.TOKEN_ENV, "local")
+    path = "/coverage?metric=gross_profit_margin"
+    assert request(path)[0] == 401
+    assert request(path, key="local", host="other.example")[0] == 403
+    status, _, raw = request(path, key="local")
+    assert status == 200 and json.loads(raw) == api._coverage_http(path)[1]
+    assert request("/coverage?metric=unknown", key="local")[0] == 404
 
 
 def test_local_only_known_paths_and_same_origin():

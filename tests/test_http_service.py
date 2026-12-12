@@ -1,5 +1,6 @@
 """部署入口的原始 HTTP 契约。通过内存连接运行真实 Handler，禁止端口和模型调用。"""
 
+import hashlib
 import http.server
 import io
 import json
@@ -274,3 +275,46 @@ def test_stream_rejections_keep_json_status_and_never_run_model(request_http, mo
     status, data, reads, _ = request_http("POST", "/verify", body=body, headers=headers, token=token)
     assert status == expected and data["detail"]
     assert reads == ([] if expected == 401 else [len(body)])
+
+
+def test_standalone_catalog_definitions_are_the_registered_cli_pages(request_http, monkeypatch):
+    from semantic_layer.explain import render_explanation
+
+    def unexpected(*args):
+        pytest.fail("只看定义不能请求模型或查询财务指标")
+
+    monkeypatch.setattr(api, "_pick_source", unexpected)
+    monkeypatch.setattr(api, "_provider", unexpected)
+    status, catalog, _, _ = request_http("GET", "/coverage")
+    assert status == 200 and catalog["metric_details"] is True
+    registry = api._registry()
+    assert len(catalog["metrics"]) == len(registry.definitions) == 20
+    for row in catalog["metrics"]:
+        assert "page" not in row
+        path = "/audit/coverage?metric=" + row["id"]
+        status, body, reads, headers = request_http("GET", path)
+        assert status == 200 and not reads and headers["Cache-Control"] == "no-store"
+        expected = render_explanation(registry.definitions[row["id"]], api._flags(registry))
+        assert body == dict(row, page=expected, page_sha256=hashlib.sha256(expected.encode()).hexdigest())
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("metric=not_registered", 404),
+    ("metric=", 400),
+    ("metric=gross_profit_margin&metric=unknown", 400),
+    ("metric=gross_profit_margin&text=x", 400),
+    ("metric=..%2FREADME.md", 400),
+    ("metric=123", 400),
+])
+def test_metric_parameter_names_a_single_registered_identifier(request_http, query, expected):
+    status, error, _, _ = request_http("GET", "/coverage?" + query)
+    assert status == expected and set(error) == {"detail"}
+
+
+def test_catalog_detail_auth_and_unavailable_registry(request_http, monkeypatch):
+    path = "/coverage?metric=gross_profit_margin"
+    monkeypatch.setattr(api, "_available_registry", lambda: None)
+    assert request_http("GET", path, token="required")[0] == 401
+    assert request_http("GET", path)[0] == 503
+    status, catalog, _, _ = request_http("GET", "/coverage")
+    assert status == 200 and not catalog.get("metric_details")
