@@ -454,3 +454,69 @@ def test_cli_cannot_use_one_pdf_for_several_companies(monkeypatch, tmp_path, pdf
     monkeypatch.setattr(ex, "verified_pairs", lambda: [("600519", 2023), ("600309", 2019)])
     monkeypatch.setattr(ex, "export_one", lambda *a, **kw: pytest.fail("尚未指定公司"))
     assert main(["export", "--pdf", str(pdf), "--out", str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize("missing", ["signature", "section", "both", "blank", "primary"])
+def test_wanhua_notes_have_a_separate_approval(tmp_path, missing):
+    path = tmp_path / "600309_2019.yaml"
+    doc = ex.load_verified(VERIFIED / path.name)
+    meta = doc["meta"]
+    if missing in ("signature", "both"):
+        del meta["signed_off_d19"]
+    if missing in ("section", "both"):
+        meta["verification_sections"].remove("D.19")
+    if missing == "blank":
+        meta["signed_off_d19"] = "  "
+    if missing == "primary":
+        meta["verification_sections"].remove("D.18")
+    path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(path)
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_output_directory_cannot_replace_the_admission_manifests(tmp_path, monkeypatch, alias):
+    from extractor.__main__ import main
+
+    directory = tmp_path / "verified"
+    directory.mkdir()
+    path = directory / "600519_2023.yaml"
+    path.write_bytes(b"signed record\n")
+    monkeypatch.setattr(ex, "VERIFIED_DIR", directory)
+    target = directory
+    if alias:
+        target = tmp_path / "alias"
+        target.symlink_to(directory, target_is_directory=True)
+    data = {"meta": {"stock_code": "600519", "fiscal_year": 2023}}
+    monkeypatch.setattr(ex, "render_yaml", lambda payload: "replacement\n")
+    with pytest.raises(ex.ExportRejected):
+        ex.write_export(data, target)
+    monkeypatch.setattr(ex, "export_one", lambda *a, **kw: pytest.fail("不能向核对清单目录导出"))
+    assert main(["export", "--stock", "600519", "--year", "2023", "--out", str(target)]) == 2
+    assert path.read_bytes() == b"signed record\n"
+
+
+def test_cli_reports_mapping_failure_without_publishing(tmp_path, monkeypatch, pdf, capsys):
+    from extractor.__main__ import main
+    from extractor.pipeline import MappingZeroHit
+
+    def fail(*_args, **_kwargs):
+        raise MappingZeroHit("模拟列映射失效")
+
+    _write_verified(tmp_path, {"bs.total_assets": "2"}, pdf)
+    monkeypatch.setattr(ex, "VERIFIED_DIR", tmp_path)
+    monkeypatch.setattr(ex, "extract_batch", fail)
+    target = tmp_path / "out"
+    assert main(["export", "--out", str(target), "--json"]) == 2
+    captured = capsys.readouterr()
+    assert "模拟列映射失效" in captured.err and not captured.out
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("value", ["\ufffe", "\uffff", "\udfff"])
+def test_nonportable_yaml_characters_cannot_enter_approved_text(tmp_path, pdf, value):
+    path = _write_verified(tmp_path, {"bs.total_assets": "1"}, pdf)
+    raw = path.read_text(encoding="utf-8").replace("short_name: 测试公司", f'short_name: "\\u{ord(value):04x}"')
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(path)

@@ -63,6 +63,7 @@ __all__ = [
     "render_yaml",
     "verified_pairs",
     "write_export",
+    "export_directory",
 ]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -93,6 +94,12 @@ def _identity(stock_code, year) -> str:
     return f"{stock_code}_{year}.yaml"
 
 
+def _approved_text(value) -> bool:
+    # PyYAML 可从转义序列构造出不能按 UTF-8 原样写回并读出的码点。
+    return (isinstance(value, str) and bool(value.strip())
+            and not re.search(r"[\ud800-\udfff\ufffe\uffff]", value))
+
+
 def load_verified(path: Path) -> dict:
     """验证清单结构和文件身份。签署内容本身仍需人工核验。"""
     path = Path(path)
@@ -106,19 +113,27 @@ def load_verified(path: Path) -> dict:
     if path.name != _identity(meta.get("stock_code"), meta.get("fiscal_year")):
         raise ExportRejected(f"{path.name} 与清单中的公司或年度不一致")
     for key in ("short_name", "full_name"):
-        if key in meta and (not isinstance(meta[key], str) or not meta[key].strip()):
+        if key in meta and not _approved_text(meta[key]):
             raise ExportRejected(f"{path.name} 的 {key} 须为非空公司名称")
     digest = meta.get("source_pdf_sha256")
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ExportRejected(f"{path.name} 缺少有效的 source_pdf_sha256")
     signed, sections = meta.get("signed_off"), meta.get("verification_sections")
-    if (not isinstance(signed, str) or not signed.strip()
+    if (not _approved_text(signed)
             or not isinstance(sections, list) or not sections
-            or not all(isinstance(v, str) and v.strip() for v in sections)):
+            or not all(_approved_text(v) for v in sections)):
         raise ExportRejected(f"{path.name} 缺少签署记录或核对章节")
     approved = data.get("fields")
     if not isinstance(approved, dict) or not approved:
         raise ExportRejected(f"{path.name} 没有已核对字段")
+    # 万华的首签明确只覆盖三张主表。三个附注字段的准入依据在 §D.19。
+    if (meta["stock_code"], meta["fiscal_year"]) == ("600309", 2019):
+        if "D.18" not in sections:
+            raise ExportRejected(f"{path.name} 缺少主表核对章节 D.18")
+        if any(str(k).startswith("notes.") for k in approved) and (
+            "D.19" not in sections or not _approved_text(meta.get("signed_off_d19"))
+        ):
+            raise ExportRejected(f"{path.name} 的附注缺少 D.19 补核记录")
     for key, value in approved.items():
         if not isinstance(key, str) or not re.fullmatch(r"[a-z_]\w*\.[a-z_]\w*", key, re.ASCII):
             raise ExportRejected(f"{path.name} 中字段名无效：{key!r}")
@@ -356,9 +371,17 @@ def render_yaml(payload: dict) -> str:
     return chr(10).join(L) + chr(10)
 
 
+def export_directory(out_dir: Path | None = None) -> Path:
+    directory = EXTRACTED_DIR if out_dir is None else Path(out_dir)
+    # 准入清单与产物同名，误用 --out 会覆盖签署记录。目录别名也要拦截。
+    if directory.resolve() == VERIFIED_DIR.resolve():
+        raise ExportRejected("导出目录与核对清单目录相同，请另选目录。")
+    return directory
+
+
 def write_export(payload: dict, out_dir: Path | None = None) -> Path:
     """落盘。**强制 LF** —— `.gitattributes` 靠它保住跨平台稳定的哈希（`D-012`）。"""
-    directory = EXTRACTED_DIR if out_dir is None else Path(out_dir)
+    directory = export_directory(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
     meta = payload["meta"]
     path = directory / _identity(meta["stock_code"], meta["fiscal_year"])

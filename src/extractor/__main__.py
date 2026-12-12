@@ -408,8 +408,9 @@ def _cmd_export(args) -> int:
         print("要导出指定年报，须同时给出 --stock 和 --year。", file=sys.stderr)
         return 2
     try:
+        directory = export_mod.export_directory(args.out)
         pairs = [(args.stock, args.year)] if args.stock is not None else export_mod.verified_pairs()
-    except export_mod.ExportRejected as exc:
+    except (OSError, export_mod.ExportRejected) as exc:
         print(f"拒绝导出：{exc}", file=sys.stderr)
         return 2
     if not pairs:
@@ -423,7 +424,7 @@ def _cmd_export(args) -> int:
     for code, year in pairs:
         try:
             payload = export_mod.export_one(code, year, pdf_path=args.pdf)
-        except (OSError, export_mod.ExportRejected) as exc:
+        except (OSError, ValueError, export_mod.ExportRejected) as exc:
             print(f"拒绝导出 {code}/{year}：{exc}", file=sys.stderr)
             return 2
         ready.append((code, year, payload))
@@ -432,7 +433,7 @@ def _cmd_export(args) -> int:
     written = []
     for code, year, payload in ready:
         try:
-            path = export_mod.write_export(payload, out_dir=args.out)
+            path = export_mod.write_export(payload, out_dir=directory)
         except (OSError, export_mod.ExportRejected) as exc:
             print(f"写入失败 {code}/{year}：{exc}", file=sys.stderr)
             return 2
