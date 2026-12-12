@@ -25,6 +25,11 @@ def verify(text):
     "毛利率91.96%（上一个报告期）", "毛利率（下 一 会 计 期 间）91.96%",
     "毛利率91.96%（上一 会计 年度）", "毛利率91.96%（上个报告期）", "下 一 报 告 期毛利率91.96%",
     "600519上一报告年度毛利率91.96%", "上一报告期间毛利率91.96%", "600519上个会计期毛利率91.96%",
+    "600519合并口径下期流动比率4.62", "600519合并口径下年毛利率22.9%",
+    "600519前期末流动比率4.62", "600519次期毛利率22.9%", "600519上月毛利率22.9%",
+    "600519下一财政年度毛利率22.9%", "上一财务年度毛利率91.96%",
+    "毛利率（下月）22.9%", "上个月毛利率91.96%", "下个月毛利率91.96%",
+    "本月毛利率91.96%", "次月毛利率91.96%",
 ])
 def test_relative_period_does_not_reuse_or_republish_the_anchor_year(fragment):
     first, relative, following, fresh = verify(
@@ -41,6 +46,7 @@ def test_relative_period_does_not_reuse_or_republish_the_anchor_year(fragment):
 
 @pytest.mark.parametrize("when", [
     "下一年", "上一个年度", "次年", "上一报告期", "上个会计年度", "上期", "下一会计期间",
+    "前期末", "次期", "上月", "下月", "上一财政年度", "下一个财务年度", "合并口径下期",
 ])
 def test_relative_time_is_refused_even_when_the_publication_year_is_explicit(when):
     question = verify(f"600519 2023年报中{when}毛利率是多少？")["answer"]
@@ -82,6 +88,8 @@ def test_a_relative_period_cannot_hide_a_new_company():
     "600519 2023年合并口径下年末流动比率4.62",
     "600519 2023年合并口径下期末流动比率4.62",
     "600519 2023年合并口径下年度毛利率91.96%",
+    "600519 2023年合并口径下年报毛利率91.96%",
+    "600519 2023年当前期末流动比率4.62",
 ])
 def test_words_across_an_annual_report_or_accounting_basis_are_not_dates(text):
     claim, = verify(text)["claims"]
@@ -97,7 +105,10 @@ def test_annual_report_and_basis_exceptions_do_not_suppress_another_marker(text)
     assert claim["verdict"] == "NOT_COVERED"
 
 
-@pytest.mark.parametrize("metric", ["本期期间费用率", "营业收入同比增长率", "应收账款周转期"])
+@pytest.mark.parametrize("metric", [
+    "本期期间费用率", "营业收入同比增长率", "应收账款周转期",
+    "当前期间费用率", "合并口径下期间费用率", "本次期间费用率",
+])
 def test_registered_metric_names_are_not_relative_periods(metric):
     answer = verify(f"600519 2023年{metric}是多少？")["answer"]
     assert not answer["refused"] and answer["value"] is not None

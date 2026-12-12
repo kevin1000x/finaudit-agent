@@ -72,14 +72,21 @@ def test_wrapped_range_does_not_judge_the_first_endpoint(separator):
     assert next_claim["verdict"] == "CONSISTENT"
 
 
-def test_six_digit_range_endpoint_with_explicit_unit_is_not_a_company():
-    first, second = claims("营运资金在176474百万元—\n176475百万元，流动比率4.62")
+@pytest.mark.parametrize("endpoint", [
+    "176475百万元", "176475.00百万元", "176475．00", "2023.12亿元", "20231231元",
+])
+def test_numeric_range_endpoint_is_not_a_company_or_date(endpoint):
+    first, second = claims(f"营运资金在176474百万元—\n{endpoint}，流动比率4.62")
     assert first["verdict"] == "NOT_COVERED" and "不止一个数" in first["reason"]
     assert second["verdict"] == "CONSISTENT"
 
 
 @pytest.mark.parametrize("next_line", [
     "- 600309 2019 年流动比率4.62", "- 2023 年毛利率91.96%", "− 归母净利率50.6%",
+    "- 600309.SH 2019年毛利率22.9%", "- 000001.sz 2023年流动比率4.62",
+    "- 830799.BJ 2023年流动比率4.62", "- 2023-12-31流动比率4.62",
+    "- 2023/6/30流动比率4.62", "- 2023.12.31流动比率4.62", "- 20231231流动比率4.62",
+    "- 2023Q1流动比率4.62", "- 2023 q3 流动比率4.62", "- 2023H1流动比率4.62",
 ])
 def test_a_new_bullet_is_not_a_range(next_line):
     first, _ = claims("毛利率91.96%\n" + next_line)

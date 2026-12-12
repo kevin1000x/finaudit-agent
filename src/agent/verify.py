@@ -384,7 +384,11 @@ _CONTINUATION = re.compile(
 _WRAPPED_RANGE = re.compile(
     r"(?<=[\d%％‰元万亿天倍次币])\s*(?:以\s*(?=[上下内外])|"
     r"(?:[-－−–—]{1,2}|[和与])\s*(?=(?:[-−－负+] ?)?"
-    r"(?!(?:19|20)\d{2} ?年|\d{6}(?![\d.．]|\s*" + HEADING_UNIT + r"))[\d.．]))",
+    r"(?!(?:19|20|１９|２０)\d{2} ?(?:年|[QＱ] ?[1-4１-４]|[HＨ] ?[12１２]|"
+    r"(?:[-－./．／] ?\d{1,2} ?){2}(?!\d)))"
+    # 600309.SH 是代码。点后接数字才是小数，明示单位的六位数或八位数仍作区间端点。
+    r"(?!(?:\d{6}|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))"
+    r"(?!\d|[.．]\d|\s*" + HEADING_UNIT + r"))[\d.．]))",
     re.IGNORECASE,
 )
 
@@ -510,10 +514,16 @@ def _subject_written(seg: str, registry) -> str | None:
         return unknown
     # 同业对照常把主体写在指标名或数值后。逐段检查括注，包括嵌套内容，
     # 不能因为其中一项是已知的单位、分母或年度而放行整段。
-    for note in _annotations(seg[锚:]):
+    # 指标本身也可能在括号内，例如「（毛利率：某公司）」。保留开括号的位置。
+    if not 说法:
+        return None
+    suffix = re.sub(r"[^（）()]", " ", seg[:锚]) + seg[锚 + len(说法):]
+    for note in _annotations(suffix):
         part = "".join(note.split())
         if not part or currency_heading(part) or part in {
-            "合并口径", "合并报表", "合并财务报表", "年报", "本次年度报告", "单位：%", "单位:%", "单位：％",
+            "合并口径", "合并报表", "合并财务报表", "合并报表口径", "合并口径下",
+            "年报", "本次年度报告", "报告期末", "本报告期", "本报告期末", "年末", "本年末", "无变动",
+            "单位：%", "单位:%", "单位：％",
         }:
             continue
         if "分母" in part and heading_basis(part, registry) == part and part != "分母":
@@ -526,6 +536,8 @@ def _subject_written(seg: str, registry) -> str | None:
 def _unrecognized_subject(text: str) -> str | None:
     head = _ENTITY.sub(" ", _PERIOD.sub(" ", text))
     原文 = " ".join(head.split())
+    if re.search(r"[A-Za-z]\s*公司|公司\s*[A-Za-z]", head):
+        return 原文
     # 先去掉完整的「上个报告期」，避免只去掉「报告期」后将「上个」误作新主体。
     if relative := period_marker(head):
         head = re.sub(r"\s*".join(relative), " ", head)
