@@ -184,3 +184,55 @@ def test_six_digit_amount_with_different_scope_header_cannot_be_compared():
     text = "600309 2019年（单位：百万元）\n600519 2023年营运资金176475"
     _, body = api.verify_endpoint({"text": text})
     assert all(c["verdict"] in ("NOT_CHECKABLE", "NOT_COVERED") for c in body["report"]["claims"])
+
+
+@pytest.mark.parametrize("header", [
+    "单位：万元 币种：人民币", "单位:万元\t币种:CNY", "（金额单位：万元 币别：人民币）",
+    "币种：人民币 金额单位：万元", "单位：万 币种：人民币",
+])
+def test_joint_heading_preserves_the_subject_and_amount_scale(header):
+    _, _, claim = verify(f"600519 2023年\n{header}\n营运资金17647490.63")
+    assert claim["verdict"] == "CONSISTENT", claim["reason"]
+    assert claim["answer"]["entity"] == "600519"
+    assert Decimal(claim["stated_value"]) == 176474906300
+    assert Decimal(claim["stated_tolerance"]) == 50
+    assert "万" in claim["inherited"]
+
+
+@pytest.mark.parametrize("header", [
+    "单位：万元 币种：人民币", "（单位：万元 币种：人民币）", "币种：人民币 单位：万元",
+])
+def test_joint_heading_cannot_turn_yuan_or_another_scale_into_a_match(header):
+    bare = verify(f"{header}\n{BASE}176474906320.08")[-1]
+    assert bare["verdict"] == "INCONSISTENT"
+    assert Decimal(bare["stated_value"]) == 1764749063200800
+    for text in (f"{header}\n{BASE}1764.7491亿元", f"{BASE}1764.7491亿元（{header}）"):
+        claim = verify(text)[-1]
+        assert claim["verdict"] == "NOT_COVERED" and "单位" in claim["reason"]
+
+
+@pytest.mark.parametrize("header", [
+    "单位：人民币", "单位：元 币种：人民币", "金额单位：万元 币别：CNY", "币种：美元", "币种：USD",
+])
+def test_currency_label_before_the_stock_and_year_is_not_an_amount_prefix(header):
+    text = f"{header}\n600519 2023年营运资金是多少？"
+    status, body = api.verify_endpoint({"text": text})
+    assert status == 200 and body["report"]["read_as"] == "QUESTION"
+    answer = body["report"]["answer"]
+    assert answer["entity"] == "600519" and answer["period"] == 2023
+    assert answer["value"] == "176474906320.08"
+
+
+def test_joint_heading_keeps_foreign_currency_and_scale_separate():
+    _, _, item = verify("600519 2023年\n单位：万元 币种：美元\n营运资金17647490.63")
+    assert item["answer"]["entity"] == "600519"
+    assert item["verdict"] == "NOT_COVERED" and "美元" in item["reason"]
+    assert "万元" in item["inherited"]
+
+
+def test_a_prefixed_amount_is_not_consumed_as_a_second_stock():
+    first, second = verify(BASE + "人民币 600309，毛利率91.96%")
+    assert first["verdict"] == "INCONSISTENT"
+    assert first["stated_text"] == "600309"
+    assert second["verdict"] == "CONSISTENT"
+    assert first["answer"]["entity"] == second["answer"]["entity"] == "600519"

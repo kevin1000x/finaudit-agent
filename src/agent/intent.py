@@ -38,7 +38,9 @@ from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
 from .periods import _PERIOD, sub_annual_period
 from .qualifiers import denominator_conflict, period_marker, separate_scope
-from .quantities import AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_prefix, parenthetical_amount
+from .quantities import (
+    AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_heading, currency_prefix, parenthetical_amount,
+)
 
 __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
 
@@ -64,8 +66,12 @@ def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
     for match in _ENTITY.finditer(text):
         start, end = match.span()
         # 小数、千分位与币种标记。逗号也可能分隔两家公司，不能一律排除。
-        if start and (text[start - 1] in ".．" or currency_prefix(text, start)):
+        if start and text[start - 1] in ".．":
             continue
+        if start and currency_prefix(text, start):
+            # 问答会把换行折叠为空格。完整表头后紧跟「代码 年度」时，币种不修饰代码。
+            if not (currency_heading(text[:start]) and _PERIOD.match(text[end:].lstrip())):
+                continue
         if re.search(r"(?<!\d)\d{1,3},$", text[max(0, start - 5):start]):
             continue
         if re.match(r"[.．]\d|,\d{3}(?!\d)", text[end:end + 5]):

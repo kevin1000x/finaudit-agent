@@ -82,9 +82,6 @@ _AMOUNT = re.compile(
     rf"|(?<![a-zａ-ｚ])({_FX})(?=(?:为|是|约为?|:|：|=)?[-−－负+]?[\d.．])",
     re.IGNORECASE,
 )
-_HEADING = re.compile(
-    rf"[（(]?(?:{_LABEL}元?{_MULTIPLE})?(?:{_LABEL})?(?:{_FX_UNIT}|{_YUAN}元?)[）)]?", re.IGNORECASE,
-)
 _RMB = re.compile(
     rf"(?:{_LABEL}|\d{_MULTIPLE}元?){_YUAN}|[（(]{_YUAN}[）)]|^{_YUAN}元?$"
     rf"|{_YUAN}(?=[-−－负+]?\d)|(?:以|按){_YUAN}(?=计|结算)", re.IGNORECASE,
@@ -100,8 +97,13 @@ def currency_prefix(text: str, at: int) -> bool:
 # 对金额保留原来的末位精度，不能将币种旁的「亿元」略读成「元」。
 _YUAN_SCALE = "(?:" + "|".join(sorted((u for u in AMOUNT if u != "人民币"), key=len, reverse=True)) + ")"
 _SCALE_ONLY = re.compile(rf"[（(]?(?:{_LABEL}|以)?({_YUAN_SCALE})计?(?:[（(]人民币[）)])?[）)]?")
+# 表头常把「单位：万元 币种：人民币」并排印出。去掉空白后，下一列标签也是单位的右边界。
+_HEADER_VALUE = rf"(?:{_YUAN_SCALE}|{_FX_UNIT}|{_YUAN})"
+_HEADING = re.compile(
+    rf"[（(]?(?:{_LABEL}{_HEADER_VALUE}[，,；;]?)?(?:{_LABEL})?{_HEADER_VALUE}[）)]?", re.IGNORECASE,
+)
 _SCALE_LABEL = re.compile(
-    rf"(?:{_LABEL}|[（(](?:{_LABEL}|以)?)({_YUAN_SCALE})(?=计?[（）()，,；;\d]|$)"
+    rf"(?:{_LABEL}|[（(](?:{_LABEL}|以)?)({_YUAN_SCALE})(?=计?(?:[（）()，,；;\d]|{_LABEL}|$))"
 )
 _AMOUNT_IN_PARENS = re.compile(rf"\s*[（(](?:{_LABEL})?{_YUAN_SCALE}[）)]")
 _COMPOUND = re.compile(
