@@ -4,6 +4,7 @@
 用 FINAUDIT_SCREENSHOTS 指定截图目录。测试强制关闭外部模型。
 """
 
+import json
 import os
 from pathlib import Path
 import secrets
@@ -23,6 +24,110 @@ def capture(page, name):
     if out:
         Path(out).mkdir(exist_ok=True, parents=True)
         page.screenshot(path=Path(out) / f"{name}.png")
+
+
+def check_evidence_binding(page):
+    """用两条计算结果相同、题面不同的真实响应检查索引和回显。"""
+    stream = "**/verify/stream"
+
+    def submit(text, payload=None):
+        recorded = []
+
+        def respond(route):
+            if payload is None:
+                response = route.fetch()
+                recorded.append(json.loads(response.body().splitlines()[-1]))
+                route.fulfill(response=response)
+            else:
+                route.fulfill(content_type="application/x-ndjson", body=json.dumps(payload) + "\n")
+
+        page.route(stream, respond, times=1)
+        page.fill("#text", text)
+        page.click("#submit")
+        page.wait_for_selector("#result:visible, #status.error")
+        if payload is None:
+            return recorded[0]
+
+    text = "\ufeff\n贵州茅台\t2023 年毛利率 91.96%\u2028贵州茅台 2023 年毛利率 60%。"
+    original = submit(text)
+    report = original["report"]
+    first, second = report["claims"]
+    a, b = first["answer"], second["answer"]
+    assert a["evidence"]["execution_hash"] == b["evidence"]["execution_hash"]
+    assert a["question_sha256"] != b["question_sha256"]
+    left, right = original["evidence"]
+    assert page.locator("#evidence").text_content() == right
+    copy_second = page.get_by_role("button", name="复制第 2 条证据")
+    assert copy_second.is_visible()
+    copy_second.press("Enter")
+    page.wait_for_function(
+        "async () => (await navigator.clipboard.readText()) === document.querySelector('#evidence').textContent"
+    )
+    assert page.locator("#page").text_content() == original["page"]
+    page.evaluate("() => { navigator.clipboard.writeText = () => Promise.reject(new Error('denied')); }")
+    copy_second.click()
+    page.wait_for_function("() => document.querySelector('#action').textContent.includes('手动复制')")
+    assert page.evaluate("getSelection().toString()") == right
+    assert not page.locator("#full").evaluate("el => el.open")
+    page.evaluate("""() => {
+      navigator.clipboard.writeText = () => new Promise((resolve, reject) => {
+        window.rejectCopy = reject;
+      });
+    }""")
+    copy_second.click()
+    page.click('[data-filter="CONSISTENT"]')
+    page.evaluate("window.rejectCopy()")
+    assert not page.inner_text("#action")
+    assert page.locator("#evidence").text_content() == left
+    assert page.get_by_role("button", name="复制第 1 条证据").is_visible()
+    page.evaluate("delete navigator.clipboard.writeText")
+
+    wrong_question = dict(a, question_sha256="0" * 64)
+    wrong_execution = dict(a, evidence=dict(a["evidence"], execution_hash="0" * 64))
+    for changed in [
+        {"evidence": [right, left]}, {"evidence": [left]}, {"evidence": [left, None]},
+        {"report": dict(report, claims=[second, first])},
+        {"evidence": [left.rsplit("\n", 1)[0], right]},
+        {"report": dict(report, claims=[first, dict(second, answer=a)])},
+        {"report": dict(report, claims=[dict(first, answer=wrong_question), second])},
+        {"report": dict(report, claims=[dict(first, answer=wrong_execution), second])},
+    ]:
+        submit(text, {**original, **changed})
+        assert page.locator("#review").is_hidden(), changed.keys()
+        assert page.locator("#page").is_visible()
+        assert page.locator("#page").text_content() == original["page"]
+        assert "完整报告" in page.inner_text("#action")
+        assert not page.locator("#detail button:visible").filter(has_text="证据").count()
+
+    for invalid in [
+        {"page": "没有对应报告"},
+        dict(original, report=dict(report, text="不同的问题")),
+        dict(original, report=dict(report, counts={})),
+        dict(original, report=dict(report, counts=dict(report["counts"], CONSISTENT=2))),
+        dict(original, report=dict(report, claims=[first, dict(second, verdict="未知")])),
+        dict(original, report=dict(report, claims=[first, dict(second, answer=None)])),
+    ]:
+        submit(text, invalid)
+        assert page.locator("#result").is_hidden()
+        assert page.locator("#submit").is_enabled()
+        assert page.input_value("#text") == text
+
+    question = "600519 2023 年毛利率是多少？"
+    response = submit(question)
+    assert page.locator("#page").is_visible()
+    synthetic = submit("900001 2023 年毛利率是多少？")
+    assert "合成" in page.inner_text("#result-title")
+    for changed in [
+        {"page": synthetic["page"]},
+        {"page": synthetic["page"], "report": dict(response["report"], answer=synthetic["report"]["answer"])},
+        {"page": response["page"].replace(response["report"]["answer"]["evidence"]["execution_hash"], "0" * 64)},
+    ]:
+        submit(question, {**response, **changed})
+        assert page.locator("#result").is_hidden()
+        assert page.locator("#status.error").is_visible()
+    submit(question)
+    assert page.locator("#page").text_content() == response["page"]
+    assert "合成" not in page.inner_text("#result-title")
 
 
 def check(browser, url, key):
@@ -64,6 +169,7 @@ def check(browser, url, key):
     page.click('[data-filter="NOT_CHECKABLE"]')
     assert "盈利能力" in page.locator("#detail").inner_text()
     assert page.locator("#evidence").is_hidden()
+    assert not page.locator("#detail button:visible").filter(has_text="证据").count()
     page.click('[data-filter="ALL"]')
     page.locator("#claims button").first.press("Enter")
     assert "年报第 63 页" in page.locator("#evidence").text_content()
@@ -152,6 +258,7 @@ def check(browser, url, key):
     page.click("#submit")
     page.wait_for_selector("#result")
     assert "0.919649" in page.inner_text("#page")
+    check_evidence_binding(page)
     page.fill("#text", sample)
     page.route("**/verify/stream", lambda route: route.fulfill(
         content_type="application/x-ndjson", body='{"progress":"checking"}\n'

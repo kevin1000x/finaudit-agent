@@ -17,6 +17,11 @@ function node(tag, text, className = "") {
   return el;
 }
 
+const evidenceBar = node("div", "", "row");
+const copyEvidence = node("button", "", "plain");
+$("source").before(evidenceBar);
+evidenceBar.append($("source"), copyEvidence);
+
 function statusLine(message, error = false) {
   $("status").textContent = message;
   $("status").classList.toggle("error", error);
@@ -25,6 +30,8 @@ function statusLine(message, error = false) {
 function clearResult() {
   pending?.abort();
   copySequence++;
+  copyEvidence.onclick = null;
+  evidenceBar.hidden = true;
   $("link").hidden = $("result").hidden = true;
   $("url").value = "";
   for (const id of ["page", "filters", "claims", "action", "evidence", "reason", "claim", "inherited", "model"]) {
@@ -168,6 +175,87 @@ function badge(kind) {
   return label;
 }
 
+// 与 verify._normalize_lines 一致，保留影响判定的换行，BOM 不能把两侧数字拼在一起。
+function normalizedInput(text) {
+  return text.split(/[\n\r\f\v\u001c-\u001e\u0085\u2028\u2029]/u)
+    .map(line => line.split(/[\p{White_Space}\u001f\ufeff]+/u).filter(Boolean).join(" "))
+    .filter(Boolean).join("\n");
+}
+
+function present(text) {
+  return typeof text === "string" && text.trim().length > 0;
+}
+
+function validAnswer(answer) {
+  const ev = answer?.evidence;
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return false;
+  if (ev.data_source != null && typeof ev.data_source !== "string") return false;
+  if (answer.refused === true) return answer.value === null && answer.refusal?.refused === true;
+  return answer.refused === false && answer.refusal === null && present(ev.data_source) &&
+    typeof answer.value === "string" && /^-?\d+(?:\.\d+)?(?:E[+-]?\d+)?$/.test(answer.value) &&
+    typeof ev.execution_hash === "string" && /^[0-9a-f]{64}$/.test(ev.execution_hash);
+}
+
+// 同一公司年度同一指标的执行指纹可以相同，还要核对题面和附录中的提问指纹。
+function matchesAnswer(answer, asked, page) {
+  function matches(label, value) {
+    if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) return false;
+    const heading = "\n      " + label + "\n      ↳ ";
+    const at = page.indexOf(heading);
+    return at >= 0 && at === page.lastIndexOf(heading) && page.startsWith(value + "\n", at + heading.length);
+  }
+  return (answer.question === asked || answer.question === asked.replace(/[ \n]+/g, " ")) &&
+    matches("这次提问的指纹", answer.question_sha256) &&
+    matches("这次执行的指纹", answer.evidence.execution_hash);
+}
+
+function validReport({report, page, model_note}, input) {
+  if (!present(page) || !present(report?.text) || report.text !== normalizedInput(input) ||
+      (model_note != null && typeof model_note !== "string") ||
+      !Array.isArray(report.claims) || !report.counts) return false;
+  if (report.read_as === "QUESTION") {
+    if (report.claims.length || !validAnswer(report.answer) ||
+        !matchesAnswer(report.answer, report.text, page)) return false;
+  } else if (report.read_as !== "STATEMENT" || !report.claims.length || report.answer !== null) {
+    return false;
+  }
+  const counts = Object.fromEntries(Object.keys(verdicts).map(kind => [kind, 0]));
+  for (const claim of report.claims) {
+    if (!present(claim?.text) || !present(claim.reason) ||
+        (claim.inherited !== null && typeof claim.inherited !== "string") ||
+        typeof claim.verdict !== "string" || !Object.hasOwn(counts, claim.verdict)) return false;
+    const {answer, verdict} = claim;
+    if (answer === null) {
+      if (verdict !== "NOT_CHECKABLE" && verdict !== "NOT_COVERED") return false;
+    } else if (verdict === "NOT_CHECKABLE" || !validAnswer(answer) ||
+               (answer.refused && verdict !== "NOT_COVERED")) return false;
+    counts[verdict]++;
+  }
+  return Object.keys(counts).every(kind => report.counts[kind] === counts[kind]);
+}
+
+// 整份报告接在摘要之后的每一段证据都必须与原序号逐字相符。禁止从报告猜测缺失片段。
+function aligned({report, page, evidence}) {
+  if (!Array.isArray(evidence) || evidence.length !== report.claims.length) return false;
+  const rule = "=".repeat(68);
+  let end = page.length;
+  for (let i = evidence.length - 1; i >= 0; i--) {
+    const {answer, asked, inherited, text} = report.claims[i];
+    const snippet = evidence[i];
+    if (answer === null) {
+      if (snippet !== null) return false;
+      continue;
+    }
+    if (typeof snippet !== "string" || !snippet.startsWith("问的是什么\n") ||
+        typeof asked !== "string" || !(inherited ? asked.endsWith(text) : asked === text) ||
+        !matchesAnswer(answer, asked, snippet)) return false;
+    const section = `\n${rule}\n第 ${i + 1} 条的证据链\n${rule}\n${snippet}\n`;
+    if (!page.endsWith(section, end)) return false;
+    end -= section.length;
+  }
+  return true;
+}
+
 // 只按服务端给出的五态分组。保留原始序号，筛选后的下标不能用来查证据。
 function review(report, evidence) {
   const claims = report.claims;
@@ -178,6 +266,9 @@ function review(report, evidence) {
     return claim.answer?.evidence.data_source?.startsWith("fixture:");
   }
   function select(index, button, focus) {
+    // 等待剪贴板权限时，用户可能已经筛选或切到另一条声明。
+    copySequence++;
+    $("action").textContent = "";
     for (const el of list.children) el.setAttribute("aria-pressed", String(el === button));
     const claim = claims[index];
     $("verdict").replaceChildren("第 " + (index + 1) + " 条", badge(claim.verdict));
@@ -186,7 +277,10 @@ function review(report, evidence) {
     $("inherited").textContent = claim.inherited || "";
     $("reason").textContent = claim.reason;
     $("evidence").textContent = evidence[index] || "";
-    $("source").hidden = $("evidence").hidden = !evidence[index];
+    const label = "第 " + (index + 1) + " 条证据";
+    copyEvidence.textContent = "复制" + label;
+    copyEvidence.onclick = () => copy($("evidence"), label);
+    evidenceBar.hidden = $("evidence").hidden = !evidence[index];
     $("evidence").scrollTop = 0;
     if (focus) {
       $("detail").focus({preventScroll: true});
@@ -227,19 +321,24 @@ function review(report, evidence) {
   filter("ALL");
 }
 
-function showResult(item) {
+function showResult(item, input) {
+  if (!validReport(item, input)) throw new Error("核查报告不完整或与提交内容不符，请重新核查。");
+  const question = item.report.read_as === "QUESTION";
+  const indexed = !question && aligned(item);
   $("page").textContent = item.page;
   $("model").hidden = !item.model_note;
   $("model").textContent = item.model_note || "";
-  $("result").hidden = false;
-  const multi = item.report?.claims?.length && Array.isArray(item.evidence);
   $("result-title").textContent = "核查结果";
-  if (item.report) $("result-title").append(node("small",
-    item.report.read_as === "QUESTION" ? "单项提问" : "待核声明 · " + item.report.claims.length + " 条"));
-  $("review").hidden = !multi;
-  $("full").open = !multi;
-  if (multi) review(item.report, item.evidence);
+  $("result-title").append(node("small", question ? "单项提问" : "待核声明 · " + item.report.claims.length + " 条"));
+  if (item.report.answer?.evidence.data_source?.startsWith("fixture:")) {
+    $("result-title").append(node("small", "合成样例 · 虚构公司与数值"));
+  }
+  $("review").hidden = !indexed;
+  $("full").open = !indexed;
+  $("result").hidden = false;
+  if (indexed) review(item.report, item.evidence);
   statusLine("");
+  if (!question && !indexed) $("action").textContent = "无法确认逐条证据与声明的对应关系，请查看完整报告原文。";
   $("result").focus({preventScroll: true});
   $("result").scrollIntoView({block: "start"});
 }
@@ -250,10 +349,11 @@ $("query").onsubmit = async event => {
   clearResult();
   pending = new AbortController();
   const {signal} = pending;
+  const input = $("text").value;
   updateCount();
   statusLine("正在提交…");
   try {
-    const response = await request("/verify/stream", JSON.stringify({text: $("text").value}), signal);
+    const response = await request("/verify/stream", JSON.stringify({text: input}), signal);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let rest = "";
     while (!signal.aborted) {
@@ -265,7 +365,7 @@ $("query").onsubmit = async event => {
       for (const line of lines) {
         const item = JSON.parse(line);
         if (item.progress) statusLine(item.progress);
-        if (typeof item.page === "string") return showResult(item);
+        if (typeof item.page === "string") return showResult(item, input);
       }
     }
   } catch (error) {
@@ -276,25 +376,25 @@ $("query").onsubmit = async event => {
   }
 };
 
-async function copy(el) {
+async function copy(el, label) {
   const operation = ++copySequence;
   try {
     await navigator.clipboard.writeText(el.value ?? el.textContent);
     if (operation !== copySequence) return;
-    $("action").textContent = el === $("url") ? "已复制复算链接。" : "已复制完整报告。";
+    $("action").textContent = "已复制" + label + "。";
   } catch {
     if (operation !== copySequence) return;
     if (el === $("url")) el.select();
     else {
-      $("full").open = true;
+      if (el === $("page")) $("full").open = true;
       window.getSelection().selectAllChildren(el);
     }
     $("action").textContent = "无法自动复制。已选中原文，请手动复制。";
   }
 }
 
-$("copy").onclick = () => copy($("page"));
-$("copyLink").onclick = () => copy($("url"));
+$("copy").onclick = () => copy($("page"), "完整报告");
+$("copyLink").onclick = () => copy($("url"), "复算链接");
 $("share").onclick = () => {
   copySequence++;
   const url = new URL("/", location.origin);
