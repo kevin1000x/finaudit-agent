@@ -1,14 +1,20 @@
 """声明的单位与倍率。问答、金额遮罩、跨行断句与比较使用同一套单位。"""
 
 import re
+from dataclasses import dataclass
 from decimal import Decimal
+
+AMOUNT_METRICS = frozenset({
+    "free_cash_flow", "net_working_capital", "net_profit_attributable_excl_nonrecurring",
+})
 
 AMOUNT = {
     "元": Decimal(1), "千元": Decimal(1000), "万元": Decimal(10000),
     "万": Decimal(10000), "百万元": Decimal(1_000_000),
     "亿": Decimal(100_000_000), "亿元": Decimal(100_000_000),
 }
-AMOUNT.update({prefix + "人民币": scale for prefix, scale in AMOUNT.items()})
+for _unit, _scale in tuple(AMOUNT.items()):
+    AMOUNT[_unit + "人民币"] = AMOUNT["人民币" + _unit] = _scale
 AMOUNT["人民币"] = Decimal(1)
 SCALE = {
     **AMOUNT,
@@ -48,8 +54,8 @@ def _pattern(*, heading: bool) -> str:
     alternatives = [_FX_UNIT + (UNIT_END if heading else "")]
     for unit in _UNITS:
         token = re.escape(unit)
-        if unit[0] in "万亿" and unit[1:] in ("人民币", "元"):
-            token = unit[0] + r"\s*" + token[1:]
+        if unit in AMOUNT:
+            token = r"\s*".join(unit).replace(r"人\s*民\s*币", r"(?:人\s*民\s*币|CNY|RMB)")
         if heading and unit in {"亿", "万", "股", "天", "人", "元", "次", "倍"}:
             token += UNIT_END
         alternatives.append(token)
@@ -90,8 +96,43 @@ def currency_prefix(text: str, at: int) -> bool:
     return bool(_PREFIX.search(text[max(0, at - 20):at]))
 
 
+# 数字后紧跟的单位由 UNIT_PATTERN 识别。这里另查列标题与括号内标明的单位。
+# 对金额保留原来的末位精度，不能将币种旁的「亿元」略读成「元」。
+_YUAN_SCALE = "(?:" + "|".join(sorted((u for u in AMOUNT if u != "人民币"), key=len, reverse=True)) + ")"
+_SCALE_ONLY = re.compile(rf"[（(]?(?:{_LABEL}|以)?({_YUAN_SCALE})计?(?:[（(]人民币[）)])?[）)]?")
+_SCALE_LABEL = re.compile(
+    rf"(?:{_LABEL}|[（(](?:{_LABEL}|以)?)({_YUAN_SCALE})(?=计?[（）()，,；;\d]|$)"
+)
+_AMOUNT_IN_PARENS = re.compile(rf"\s*[（(](?:{_LABEL})?{_YUAN_SCALE}[）)]")
+_COMPOUND = re.compile(
+    r"(?:百万元?|[千万亿]?元|[万亿])(?:人民币)?(?:[/／]|每)[\u4e00-\u9fffA-Za-z]"
+    r"|(?:[万亿][万亿]|[十千][万亿]|百亿)元?"
+)
+
+
+def normalize_unit(text: str) -> str:
+    return re.sub(r"RMB|CNY", "人民币", "".join(text.split()), flags=re.IGNORECASE)
+
+
+def parenthetical_amount(text: str, at: int) -> bool:
+    return bool(_AMOUNT_IN_PARENS.match(normalize_unit(text[at:at + 32])))
+
+
+def amount_labels(text: str) -> tuple[str, ...]:
+    compact = normalize_unit(text)
+    if only := _SCALE_ONLY.fullmatch(compact):
+        return (only[1],)
+    return tuple(dict.fromkeys(m[1] for m in _SCALE_LABEL.finditer(compact)))
+
+
+def compound_amount(text: str) -> bool:
+    """未建模的复合倍率或分母，不能用单位前缀核查。"""
+    return bool(_COMPOUND.search(normalize_unit(text)))
+
+
 def currency_heading(text: str) -> bool:
-    return bool(_HEADING.fullmatch("".join(text.split())))
+    compact = normalize_unit(text)
+    return bool(_HEADING.fullmatch(compact) or _SCALE_ONLY.fullmatch(compact))
 
 
 def declares_yuan(text: str) -> bool:
@@ -106,10 +147,47 @@ def foreign_currency(text: str, *, heading: bool = False) -> str | None:
     return match[match.lastindex] if match else None
 
 
+@dataclass
+class AmountHeading:
+    """同一主体、年度的金额标题。币种与倍率各自继承，只用于比较。"""
+
+    currency: str | None = None
+    units: tuple[str, ...] = ()
+    compound: bool = False
+    entity: str | None = None
+    period: int | None = None
+
+    def advance(self, text, entity, period, *, heading: bool) -> None:
+        # 注释或暂时无法识别的主体不表示换公司。
+        if (
+            (self.entity is not None and isinstance(entity, str) and entity != self.entity)
+            or (self.period is not None and isinstance(period, int) and period != self.period)
+        ):
+            self.currency, self.units, self.compound = None, (), False
+            self.entity = self.period = None
+        if self.currency and declares_yuan(text):
+            self.currency = None
+        if heading:
+            if currency := foreign_currency(text, heading=True):
+                self.currency = currency
+            units = amount_labels(text)
+            compound = compound_amount(text)
+            if units or compound:
+                self.units, self.compound = units, compound
+
+    def bind(self, entity, period) -> None:
+        if self.currency or self.units or self.compound:
+            if isinstance(entity, str):
+                self.entity = entity
+            if isinstance(period, int):
+                self.period = period
+
+
 # 只在单位已经开始或有明确币种时拼接，避免把「万华化学」等公司标题吸入前一条。
 _SUFFIX_BREAK = re.compile(
     rf"(?<=[万亿元])\n(?=(?:{_FX}|人民币|元){UNIT_END})"
-    rf"|(?<=[\d万亿元])\n(?={_CURRENCY_NOTE})", re.IGNORECASE,
+    rf"|(?<=[\d万亿元])\n(?={_CURRENCY_NOTE})"
+    rf"|(?<=\d)\n(?=[（(](?:{_LABEL})?{_YUAN_SCALE}[）)](?:$|[。；;，]))", re.IGNORECASE,
 )
 _PREFIX_BREAK = re.compile(
     rf"(?<![a-zａ-ｚ:：])({_FX})\n(?=[-−－负+]?(?!\d{{6}}(?!\d)|(?:19|20)\d{{2}}年)\d)", re.IGNORECASE,

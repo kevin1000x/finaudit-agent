@@ -44,8 +44,9 @@ from .answer import Answer, answer_question, refusal_reason, render_answer
 from .periods import mask_annual_dates
 from .qualifiers import PERIOD_WORDS, heading_basis, period_marker, separate_scope
 from .quantities import (
-    AMOUNT, HEADING_UNIT, SCALE, UNIT_PATTERN,
-    currency_heading, declares_yuan, foreign_currency, join_currency_lines,
+    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, SCALE, UNIT_PATTERN,
+    AmountHeading, amount_labels, compound_amount, currency_heading, foreign_currency,
+    join_currency_lines, normalize_unit,
 )
 from .intent import (
     _AMBIGUOUS_PREFIX,
@@ -57,6 +58,7 @@ from .intent import (
     _match_alias,
     _match_entities,
     _mentions,
+    amount_tail,
     entity_codes,
     explicit_entities,
     sub_annual_period,
@@ -148,15 +150,12 @@ _NON_EQUALITY = re.compile(
     r"不及|不足|不到|不满|不超|不等于|不为|不是|并非|未达|以上|以下|以内|以外|"
     r"突破|逾|[（(]\s*[-−－负+]?\s*[\d.．]|[\d%％‰元万亿天]\s*(?:至|到|[~～])"
 )
-_AMOUNT_METRICS = frozenset({
-    "free_cash_flow", "net_working_capital", "net_profit_attributable_excl_nonrecurring",
-})
 
 
 def _compatible_unit(metric_id: str, unit: str | None) -> bool:
     if unit is None:
         return True
-    if metric_id in _AMOUNT_METRICS:
+    if metric_id in AMOUNT_METRICS:
         return unit in AMOUNT
     if metric_id.endswith("_turnover_days"):
         return unit == "天"
@@ -287,16 +286,16 @@ class VerifyReport:
         return got
 
 
-def _mask(text: str) -> str:
+def _mask(text: str, registry=None) -> str:
     """只遮掉意图解析认定的代码与年份，等宽替换以保留原文位置。"""
     # 不使用空格，符号和单位的可选间距不能跨越代码或年份。
     chars = list(mask_annual_dates(text))
-    for match in entity_codes(text):
+    for match in entity_codes(text, registry):
         chars[match.start():match.end()] = "▧" * len(match.group())
     return _PERIOD.sub(lambda m: "▧" * len(m.group()), "".join(chars))
 
 
-def numbers_in(text: str) -> list:
+def numbers_in(text: str, registry=None) -> list:
     """这句话里**所有**用户写下的数（先遮掉主体与期间）。
 
     🔴 **不是只找第一个。** 一句话里剩下两个数时，「要核的是哪一个」没有答案：
@@ -309,13 +308,13 @@ def numbers_in(text: str) -> list:
 
     ⇒ 交出**全部**，由 `_judge()` 在多于一个时拒答。
     """
-    masked = _mask(text)
+    masked = _mask(text, registry)
     return [m for m in _NUMBER.finditer(masked)]
 
 
-def _as_stated(m):
+def _as_stated(m, *, unit_override=None):
     raw = m.group(1)
-    unit = "".join(m.group(2).split()) if m.group(2) else None
+    unit = unit_override or (normalize_unit(m.group(2)) if m.group(2) else None)
     try:
         base = Decimal(raw.translate(_NUMERIC_TRANSLATION))
     except InvalidOperation:  # pragma: no cover - 正则已经保证它是个数
@@ -526,7 +525,7 @@ def _entity_in(seg: str, source, registry):
     ⇒ **判据只能有一处实现。** 顺序也照搬：先六位代码，后公司简称。
     """
     # 与 `_mask` 同一条判据：后面紧跟金额单位的六位数是金额，不是代码。
-    codes = explicit_entities(seg, getattr(source, "entity_names", None))
+    codes = explicit_entities(seg, getattr(source, "entity_names", None), registry)
     if len(codes) > 1:
         return AMBIGUOUS
     if codes:
@@ -574,6 +573,7 @@ def _judge(
     seg: str,
     extra: list,
     heading_currency: str | None = None,
+    unit_conflict: bool = False,
 ) -> tuple:
     """`(判定, 理由)`。**这是全模块唯一决定五态的地方。**
 
@@ -614,10 +614,12 @@ def _judge(
 
     unit_warning = ""
     currency = foreign_currency(seg)
-    if answer.metric_id in _AMOUNT_METRICS:
+    if answer.metric_id in AMOUNT_METRICS:
         currency = currency or heading_currency
     if currency:
         unit_warning = f"声明中的单位「{currency}」涉及外币，无法与人民币直接换算，未作数值比较。"
+    elif unit_conflict:
+        unit_warning = "金额单位与指标或其他单位标注冲突，未作数值比较。"
     elif not _compatible_unit(answer.metric_id or "", stated.unit):
         unit_warning = f"声明中的单位「{stated.unit}」与指标不匹配或无法换算，未作数值比较。"
 
@@ -731,7 +733,12 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     segments = split_segments(normalized)
 
     # `D-041` §1 的判据：整段里有没有一个没被主体 / 期间消耗掉的数值。
-    if not any(stated_value(seg) for seg in segments):
+    seen_label = False
+    for seg in segments:
+        if numbers_in(seg, registry) or (seen_label and amount_tail(seg, registry)):
+            break
+        seen_label = seen_label or bool(amount_labels(seg))
+    else:
         return VerifyReport(
             text=normalized,
             read_as=ReadAs.QUESTION,
@@ -750,12 +757,17 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     # 独立标题的限定也约束下一条写全公司和年份的声明。公司和年份始终单独判断。
     口径限定 = []
     期间限定 = []
-    币种限定 = 币种范围 = None
+    amount_heading = AmountHeading()
     #: 已经打出去几次问。见 `MAX_CHECKABLE_CLAIMS` 的注释。
     问过 = 0
 
     for seg in segments:
-        找到 = numbers_in(seg)
+        # 只有金额指标后的六位整数需要把标题带回题面，保证断句与问答按同一规则识别代码。
+        unit_prefix = ""
+        if amount_heading.units and amount_tail(seg, registry):
+            unit_prefix = f"（金额单位：{amount_heading.units[0]}）"
+        qualified = unit_prefix + seg
+        找到 = numbers_in(qualified, registry)
         stated = _as_stated(找到[0]) if 找到 else None
         extra = 找到[1:]
 
@@ -763,7 +775,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         #    两件事分开认：一句话可以写了公司没写年份（「万华化学的资产负债率 62%」），
         #    那时该承接的只有年份，**主体绝不能承接** —— 否则报告会拿茅台的数
         #    去否定一条关于万华化学的声明，还印一句「承自前一句」当作交代。
-        own_e = _entity_in(seg, source, registry)
+        own_e = _entity_in(qualified, source, registry)
         own_p = _period_in(seg)
         # 🔴 **认不出的主体也是主体**（2026-11-01 实测）。「宁德时代 2023 年毛利率
         #    91.96%」跟在一句茅台后面时曾判 ✅ 一致 —— `own_e` 是 `None`，
@@ -812,17 +824,9 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         else:
             下一期间 = ctx_period
 
-        # 独立币种标题作用于同主体、同年度的金额，明确切换主体、期间或人民币才解除。
-        # 临时读不出主体（如插入一行注释）不证明发生了切换。
-        if 币种限定 and (
-            declares_yuan(seg)
-            or (币种范围 and isinstance(own_e, str) and own_e != 币种范围[0])
-            or (币种范围 and isinstance(own_p, int) and own_p != 币种范围[1])
-        ):
-            币种限定 = 币种范围 = None
+        amount_heading.advance(seg, own_e, own_p, heading=stated is None)
+        amount_heading.bind(下一主体, 下一期间)
         if stated is None:
-            if currency := foreign_currency(seg, heading=True):
-                币种限定, 币种范围 = currency, None
             口径限定.extend(word for word in (范围, 分母) if word)
             期间限定.extend(word for word in (相对, 非年度) if word)
             # 这一句不可核，但主体与期间可能就写在它里面，留给后面用。
@@ -894,14 +898,24 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         for 限定 in dict.fromkeys(口径限定 + 期间限定):
             前缀 += "（" + 限定 + "）"
             承.append("前文限定「" + 限定 + "」")
-        asked = (前缀 + seg) if 前缀 else seg
+        asked = 前缀 + (qualified if amount_heading.units else seg)
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
-        # 币种只限定比较，不能进入指标选择或取数。
-        if 币种限定:
-            if isinstance(下一主体, str) and isinstance(下一期间, int):
-                币种范围 = (下一主体, 下一期间)
-            if answer.metric_id in _AMOUNT_METRICS:
-                承.append("前文限定「" + 币种限定 + "」")
+        # 倍率同时适用于声明值和末位容差，不改变原始报表字段或公式取数。
+        labels = amount_labels(seg)
+        monetary = answer.metric_id in AMOUNT_METRICS
+        if monetary:
+            labels += amount_heading.units
+            for label in (amount_heading.currency, *amount_heading.units):
+                if label:
+                    承.append("前文限定「" + label + "」")
+        unit_conflict = monetary and (amount_heading.compound or compound_amount(seg) or bool(unit_prefix and not labels))
+        if labels and not unit_conflict:
+            specified = {AMOUNT[label] for label in labels}
+            if stated.unit not in (None, "人民币"):
+                specified.add(SCALE.get(stated.unit))
+            unit_conflict = not monetary or len(specified) > 1 or not _compatible_unit(answer.metric_id, stated.unit)
+            if not unit_conflict and stated.unit in (None, "人民币"):
+                stated = _as_stated(找到[0], unit_override=labels[0])
         inherited = "、".join(承) + " 承自前一句" if 承 else None
         问过 += 1
 
@@ -914,7 +928,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         期间限定.clear()
         ctx_entity, ctx_period = 下一主体, 下一期间
 
-        verdict, reason = _judge(answer, stated, registry, seg, extra, 币种限定)
+        verdict, reason = _judge(answer, stated, registry, seg, extra, amount_heading.currency, unit_conflict)
         reason = "".join(没承) + reason
         claims.append(
             Claim(

@@ -38,7 +38,7 @@ from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
 from .periods import _PERIOD, sub_annual_period
 from .qualifiers import denominator_conflict, period_marker, separate_scope
-from .quantities import HEADING_UNIT, currency_prefix
+from .quantities import AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_prefix, parenthetical_amount
 
 __all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
 
@@ -48,7 +48,17 @@ _ENTITY = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 _QUANTITY = re.compile(r"\s*" + HEADING_UNIT, re.IGNORECASE)
 
 
-def entity_codes(text: str) -> list[re.Match[str]]:
+def amount_tail(text: str, registry) -> bool:
+    """仅在已登记金额指标紧跟六位整数时，允许使用表头的金额单位消歧。"""
+    tail = re.search(r"(?<![\d.．,])\d{6}$", text)
+    if not tail:
+        return False
+    before = text[:tail.start()].rstrip(" 为是约:：=正负+-−－")
+    return any(key in AMOUNT_METRICS and before.endswith(alias)
+               for alias, key in registry.by_alias.items())
+
+
+def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
     """排除金额、百分数及小数的六位数字，保留股票代码及其在原文中的位置。"""
     matches = []
     for match in _ENTITY.finditer(text):
@@ -60,8 +70,14 @@ def entity_codes(text: str) -> list[re.Match[str]]:
             continue
         if re.match(r"[.．]\d|,\d{3}(?!\d)", text[end:end + 5]):
             continue
-        if not _QUANTITY.match(text, end):
-            matches.append(match)
+        if _QUANTITY.match(text, end):
+            continue
+        if start and not text[:start].rstrip().endswith(("代码", "代号")) and parenthetical_amount(text, end):
+            if registry is None or amount_tail(text[:end], registry):
+                continue
+        if end == len(text) and registry is not None and amount_tail(text, registry) and amount_labels(text):
+            continue
+        matches.append(match)
     return matches
 
 
@@ -151,9 +167,9 @@ def _mentions(text: str, terms) -> list[tuple[int, str]]:
     return visible
 
 
-def explicit_entities(text: str, entity_names) -> list[str]:
+def explicit_entities(text: str, entity_names, registry=None) -> list[str]:
     """有明示代码时仍检查并列的其他公司。单个附注简称与代码冲突时仍按代码。"""
-    codes = {m.group(1) for m in entity_codes(text)}
+    codes = {m.group(1) for m in entity_codes(text, registry)}
     if len(codes) != 1 or not hasattr(entity_names, "items"):
         return sorted(codes)
     mentions = _mentions(text, entity_names)
@@ -400,7 +416,7 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
     if definition and (conflict := denominator_conflict(q, definition)):
         return Refusal(RefusalCode.INTENT_INCOMPLETE, conflict)
 
-    entities = explicit_entities(q, entity_names)
+    entities = explicit_entities(q, entity_names, registry)
     periods = sorted({int(y) for y in _PERIOD.findall(q)})
     entity_source = "六位代码"
 
