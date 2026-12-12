@@ -39,7 +39,7 @@ from semantic_layer.resolve import Refusal, RefusalCode, Registry
 from .periods import _PERIOD, sub_annual_period
 from .qualifiers import denominator_conflict, is_display_note, period_marker, separate_scope
 from .quantities import (
-    AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_heading, currency_prefix,
+    AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_heading, currency_prefix, declares_yuan, foreign_currency,
     parenthetical_unit, ratio_heading, ratio_labels, ratio_prefix,
 )
 
@@ -140,8 +140,9 @@ def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
         if registry is not None and _ends_quantity(text, end):
             key, labelled = _before_number(before, registry)
             kind = _column_kind(key)
-            if (labelled or (kind == "amount" and amount_labels(text))
-                    or (kind == "ratio" and ratio_labels(text))):
+            if labelled or (kind == "amount" and (
+                amount_labels(text) or declares_yuan(text) or foreign_currency(text, heading=True)
+            )) or (kind == "ratio" and ratio_labels(text)):
                 continue
         matches.append(match)
     return matches

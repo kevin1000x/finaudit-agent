@@ -43,12 +43,12 @@ from semantic_layer.explain import wrap
 from .answer import Answer, answer_question, refusal_reason, render_answer
 from .periods import mask_annual_dates
 from .qualifiers import (
-    PERIOD_WORDS, annotation_parts, heading_basis, is_basis_note, period_marker, separate_scope, source_name_conflict,
+    PERIOD_WORDS, annotation_parts, heading_basis, is_basis_note, is_display_note, period_marker, separate_scope, source_name_conflict,
 )
 from .quantities import (
     AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, UNIT_PATTERN,
-    UnitHeading, amount_labels, comparison_text, compound_amount, compound_ratio, currency_heading, foreign_currency,
-    join_currency_lines, normalize_unit, ratio_heading, ratio_labels, ratio_prefix,
+    ColumnLabels, UnitHeading, amount_labels, comparison_text, compound_amount, compound_ratio, foreign_currency,
+    join_currency_lines, normalize_unit, ratio_labels, ratio_prefix,
 )
 from .intent import (
     _AMBIGUOUS_PREFIX,
@@ -354,12 +354,15 @@ def _apply_units(stated, number, seg, qualified, heading: UnitHeading, metric_id
     inherited = ()
     if monetary:
         labels += heading.units
-        inherited = tuple(u for u in (heading.currency, *heading.units) if u)
+        denomination = heading.currency or ("人民币" if heading.yuan and not heading.units else None)
+        inherited = tuple(u for u in (denomination, *heading.units) if u)
     elif _compatible_unit(metric_id, "%"):
         ratios += heading.ratios
         inherited = heading.ratios
 
-    if compound_ratio(seg) or (monetary and (heading.compound or compound_amount(seg))):
+    if compound_ratio(seg) or (monetary and (heading.unsupported_amount or compound_amount(seg))):
+        return stated, True, inherited
+    if heading.unsupported_ratio and _compatible_unit(metric_id, "%"):
         return stated, True, inherited
 
     prefix = ratio_prefix(qualified, number.start())
@@ -813,6 +816,34 @@ def _judge(
     )
 
 
+_COLUMN_CODE = re.compile(
+    r"(?:(?:证券|股票)?代码\s*[:：]?\s*)?(?<!\d)(?:(?:SH|SZ|BJ)\.?)?\d{6}(?:\.(?:SH|SZ|BJ))?(?!\d)", re.I,
+)
+_COLUMN_YEAR = re.compile(_PERIOD.pattern + r"(?:度(?:报告)?)?")
+_COLUMN_SCOPE = re.compile(
+    r"^(?:[（(]([^（）()]+)[）)]|([^（）()]+?))(?=\s*(?:[（(]|(?:金额|比例|货币)?单位|币[别种]))"
+)
+
+
+def _column_labels(seg: str, source) -> ColumnLabels:
+    """只移除表头中的主体和年度，再要求剩下的整段是单位。
+
+    在确认没有待核数值后调用。这里只找标签，主体的匹配与边界检查仍用原文。
+    「贵州茅台2023年（%）」可以沿用，「贵州茅台2023年毛利率（%）」不能约束下一指标。
+    """
+    label = _COLUMN_YEAR.sub(" ", mask_annual_dates(seg).replace("▧", " "))
+    label = _COLUMN_CODE.sub(" ", label)
+    for name in dict.fromkeys(n for _, n in _mentions(seg, getattr(source, "entity_names", None) or {})):
+        label = label.replace(name, " ")
+    label = re.sub(r"[（(][）)]", "", "".join(label.split()))
+    if left := _COLUMN_SCOPE.match(label):
+        if is_display_note(left[1] or left[2]):
+            label = label[left.end():]
+    # 括注共用一对括号时，「亿元、美元」要分别检查。不能让闭括号掩盖币种。
+    parts = [p for p in re.split(r"[（）()、/／或，,；;]", label) if p and not is_display_note(p)]
+    return ColumnLabels.parse(label, parts)
+
+
 def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport:
     """一段话 → 一份核查报告，或者（没有待核数值时）今天那条问答路径。
 
@@ -825,14 +856,19 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     segments = split_segments(normalized)
 
     # `D-041` §1 的判据：整段里有没有一个没被主体 / 期间消耗掉的数值。
-    seen_labels = set()
+    # 同一请求内的重复列头仅解析一次。只缓存无待核数值的短语，不跨请求留原文。
+    columns = {}
+
+    def column_for(segment: str) -> ColumnLabels:
+        if segment not in columns:
+            columns[segment] = _column_labels(segment, source)
+        return columns[segment]
+
+    seen_labels = {}
     for seg in segments:
         if numbers_in(seg, registry) or (seen_labels and quantity_tail(seg, registry) in seen_labels):
             break
-        if amount_labels(seg):
-            seen_labels.add("amount")
-        if ratio_heading(seg):
-            seen_labels.add("ratio")
+        column_for(seg).note_units(seen_labels)
     else:
         return VerifyReport(
             text=normalized,
@@ -853,17 +889,19 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     口径限定 = []
     期间限定 = []
     heading = UnitHeading()
+    # 仅用于数字遮罩。不完整表头里的单位也足以说明紧随的六位数不能用作公司代码。
+    hints = {}
     #: 已经打出去几次问。见 `MAX_CHECKABLE_CLAIMS` 的注释。
     问过 = 0
 
     for seg in segments:
         # 只有登记指标后的六位整数需要把标题带回题面，保证断句与问答按同一规则识别代码。
         unit_prefix = ""
-        kind = quantity_tail(seg, registry) if heading.units or heading.ratios else None
-        if kind == "amount" and heading.units:
-            unit_prefix = f"（金额单位：{heading.units[0]}）"
-        elif kind == "ratio" and heading.ratios:
-            unit_prefix = f"（比例单位：{heading.ratios[0]}）"
+        kind = quantity_tail(seg, registry) if hints else None
+        if kind == "amount" and kind in hints:
+            unit_prefix = f"（金额单位：{hints[kind]}）"
+        elif kind == "ratio" and kind in hints:
+            unit_prefix = f"（比例单位：{hints[kind]}）"
         qualified = unit_prefix + seg
         找到 = numbers_in(qualified, registry)
         stated = _as_stated(找到[0]) if 找到 else None
@@ -886,8 +924,11 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             # 纯限定短语不构成新主体。有任何额外文字时保留主体边界检查。
             生主体 = None
 
-        if stated is None and (currency_heading(seg) or ratio_heading(seg)):
-            生主体 = None
+        column = column_for(seg) if stated is None else None
+        if column is not None:
+            column.note_units(hints)
+            if column.complete:
+                生主体 = None
 
         if 范围:
             下一主体 = _Blocked(
@@ -931,7 +972,13 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         else:
             下一期间 = ctx_period
 
-        heading.advance(seg, own_e, own_p, heading=stated is None)
+        if column is not None:
+            # 指标括注只描述该指标。未认全的表头若带明确倍率，不能直接回退到裸值比较。
+            if isinstance(下一主体, _Blocked) or isinstance(下一期间, _Blocked):
+                column = ColumnLabels()
+            elif not column.complete and (column.units or column.ratios) and _match_alias(registry, seg)[0]:
+                column = ColumnLabels()
+        heading.advance(seg, own_e, own_p, column=column)
         heading.bind(下一主体, 下一期间)
         if stated is None:
             口径限定.extend(word for word in (范围, 分母) if word)
@@ -1007,13 +1054,19 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             承.append("前文限定「" + 限定 + "」")
         # 标题可能已因换主体或年度失效。尤其当金额恰好等于新公司的代码时，
         # 不得在去掉旧单位后又拿该数字作无单位的等值比较。
-        dropped_unit = bool(unit_prefix and not (heading.units or heading.ratios))
-        asked = 前缀 + (seg if dropped_unit else qualified)
+        applicable = (
+            (*heading.units, heading.currency, "人民币" if heading.yuan else None)
+            if kind == "amount" else heading.ratios
+        )
+        dropped_unit = bool(unit_prefix and hints[kind] not in applicable)
+        asked = 前缀 + qualified
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
         stated, unit_conflict, inherited_units = _apply_units(
             stated, 找到[0], seg, qualified, heading, answer.metric_id or "",
         )
         unit_conflict = unit_conflict or dropped_unit
+        if dropped_unit:
+            没承.append(f"前文的「{hints[kind]}」仅用于区分六位数与股票代码，未沿用该单位。")
         承.extend("前文限定「" + unit + "」" for unit in inherited_units)
         inherited = "、".join(承) + " 承自前一句" if 承 else None
         问过 += 1

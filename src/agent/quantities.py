@@ -222,39 +222,83 @@ def foreign_currency(text: str, *, heading: bool = False) -> str | None:
     return match[match.lastindex] if match else None
 
 
+@dataclass(frozen=True)
+class ColumnLabels:
+    """表头中的单位。只有整行已识别时才能用于换算，否则只用于区分六位数和代码。"""
+
+    units: tuple[str, ...] = ()
+    ratios: tuple[str, ...] = ()
+    complete: bool = False
+    currency: str | None = None
+    yuan: bool = False
+
+    @classmethod
+    def parse(cls, text: str, parts: list[str]) -> "ColumnLabels":
+        if not parts:
+            return cls()
+        if not all(ratio_heading(p) or currency_heading(p) for p in parts):
+            return cls(
+                amount_labels(text), ratio_labels(text), False,
+                foreign_currency(text, heading=True), declares_yuan(text),
+            )
+        units = tuple(dict.fromkeys(u for p in parts for u in amount_labels(p)))
+        ratios = tuple(dict.fromkeys(r for p in parts for r in ratio_labels(p)))
+        currency = next((fx for p in parts if (fx := foreign_currency(p, heading=True))), None)
+        return cls(units, ratios, True, currency, any(declares_yuan(p) for p in parts))
+
+    def note_units(self, hints: dict[str, str]) -> None:
+        if self.units:
+            hints["amount"] = self.units[0]
+        elif self.currency or self.yuan:
+            hints["amount"] = self.currency or "人民币"
+        if self.ratios:
+            hints["ratio"] = self.ratios[0]
+
+
 @dataclass
 class UnitHeading:
     """同一主体、年度的单位标题。金额和比例分别继承，只用于比较。"""
 
     currency: str | None = None
+    yuan: bool = False
     units: tuple[str, ...] = ()
     ratios: tuple[str, ...] = ()
-    compound: bool = False
+    unsupported_amount: bool = False
+    unsupported_ratio: bool = False
     entity: str | None = None
     period: int | None = None
 
-    def advance(self, text, entity, period, *, heading: bool) -> None:
+    def advance(self, text, entity, period, *, column: ColumnLabels | None) -> None:
         # 注释或暂时无法识别的主体不表示换公司。
         if (
             (self.entity is not None and isinstance(entity, str) and entity != self.entity)
             or (self.period is not None and isinstance(period, int) and period != self.period)
         ):
-            self.currency, self.units, self.ratios, self.compound = None, (), (), False
+            self.currency, self.units, self.ratios = None, (), ()
+            self.unsupported_amount = self.unsupported_ratio = False
+            self.yuan = False
             self.entity = self.period = None
-        if self.currency and declares_yuan(text):
-            self.currency = None
-        if heading:
-            if ratio_heading(text):
-                self.ratios = ratio_labels(text)
-            if currency := foreign_currency(text, heading=True):
+        if column is None:
+            if self.currency and declares_yuan(text):
+                self.currency = None
+        else:
+            if column.complete and column.yuan:
+                self.currency = None
+                self.yuan = True
+            if column.ratios:
+                self.ratios = column.ratios
+                self.unsupported_ratio = not column.complete
+            # 外币或复合单位即使不构成完整表头，也不能作为可换算的人民币金额放行。
+            if currency := column.currency or foreign_currency(text, heading=True):
                 self.currency = currency
-            units = amount_labels(text)
+                self.yuan = False
             compound = compound_amount(text)
-            if units or compound:
-                self.units, self.compound = units, compound
+            if column.units or compound:
+                self.units = column.units
+                self.unsupported_amount = compound or not column.complete
 
     def bind(self, entity, period) -> None:
-        if self.currency or self.units or self.ratios or self.compound:
+        if self.currency or self.yuan or self.units or self.ratios or self.unsupported_amount:
             if isinstance(entity, str):
                 self.entity = entity
             if isinstance(period, int):
