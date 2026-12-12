@@ -35,6 +35,7 @@ function clearResult() {
   pending = null;
   copySequence++;
   copyEvidence.onclick = null;
+  $("download").onclick = null;
   evidenceBar.hidden = true;
   $("link").hidden = $("result").hidden = true;
   $("url").value = "";
@@ -496,6 +497,7 @@ function showResult(item, input) {
   const question = item.report.read_as === "QUESTION";
   const indexed = !question && aligned(item);
   $("page").textContent = item.page;
+  $("download").onclick = () => downloadReport(item.page);
   $("model").hidden = !item.model_note;
   $("model").textContent = item.model_note || "";
   $("result-title").textContent = "核查结果";
@@ -584,6 +586,31 @@ $("query").onsubmit = async event => {
     }
   }
 };
+
+function downloadReport(page) {
+  copySequence++;
+  $("action").textContent = "";
+  try {
+    const link = document.createElement("a");
+    // Blob 会把未配对的代理码元静默替换为 U+FFFD，不能按原文交付。
+    if (!("download" in link) || typeof URL.revokeObjectURL !== "function" || /[\ud800-\udfff]/u.test(page)) {
+      throw new Error();
+    }
+    const url = URL.createObjectURL(new Blob([page], {type: "text/plain;charset=utf-8"}));
+    try {
+      link.download = "finaudit-report.txt";
+      link.href = url;
+      document.body.append(link);
+      link.click();
+    } finally {
+      // 浏览器可能异步打开文件。点击后不推断用户已确认保存。
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      link.remove();
+    }
+  } catch {
+    $("action").textContent = "无法启动下载，请复制完整报告。";
+  }
+}
 
 async function copy(el, label, status = $("action")) {
   const operation = ++copySequence;

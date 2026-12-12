@@ -27,6 +27,62 @@ def capture(page, name):
         page.screenshot(path=Path(out) / f"{name}.png")
 
 
+def download_report(page, expected):
+    """点击一次只触发本地文件。保留服务原文，包括缩进、行末和每条证据。"""
+    target = page.get_by_role("button", name="下载完整报告", exact=True)
+    assert target.is_visible() and target.is_enabled()
+    requests = []
+
+    def record(req):
+        if req.url.startswith(("http:", "https:")):
+            requests.append(req.url)
+
+    page.on("request", record)
+    with page.expect_download(timeout=4000) as received:
+        target.press("Enter")
+    download = received.value
+    assert download.url.startswith("blob:") and download.suggested_filename == "finaudit-report.txt"
+    assert download.path().read_bytes() == expected.encode("utf-8")
+    page.remove_listener("request", record)
+    assert not requests
+    assert not page.locator("a[download]").count()
+    assert "无法启动下载" not in page.inner_text("#action")
+    return download.url
+
+
+def check_download_fallback(page, expected):
+    """下载不可用时保留完整复制及原文，恢复后正常释放临时 URL。"""
+    page.evaluate("""() => {
+      window.savedCreateURL = URL.createObjectURL;
+      URL.createObjectURL = undefined;
+      window.savedRevokeURL = URL.revokeObjectURL;
+      URL.revokeObjectURL = url => { window.releasedURL = url; window.savedRevokeURL(url); };
+    }""")
+    assert page.get_by_role("button", name="下载完整报告", exact=True).is_visible()
+    page.click("#download")
+    assert "复制完整报告" in page.inner_text("#action")
+    assert page.locator("#page").text_content() == expected
+    page.click("#copy")
+    page.wait_for_function("async text => (await navigator.clipboard.readText()) === text", arg=expected)
+    # 链接加入文档后浏览器拒绝点击也必须释放 URL。
+    page.evaluate("""() => {
+      URL.createObjectURL = window.savedCreateURL;
+      delete window.savedCreateURL;
+      HTMLAnchorElement.prototype.click = function() {
+        window.failedURL = this.href;
+        throw new Error("blocked");
+      };
+    }""")
+    page.click("#download")
+    assert "复制完整报告" in page.inner_text("#action")
+    assert not page.locator("a[download]").count()
+    page.wait_for_function("() => !!window.failedURL && window.failedURL === window.releasedURL", timeout=4000)
+    page.evaluate("delete HTMLAnchorElement.prototype.click")
+    url = download_report(page, expected)
+    page.wait_for_function("url => window.releasedURL === url", arg=url, timeout=4000)
+    page.evaluate("URL.revokeObjectURL = window.savedRevokeURL; delete window.savedRevokeURL")
+
+
 def check_evidence_binding(page):
     """用两条计算结果相同、题面不同的真实响应检查索引和回显。"""
     stream = "**/verify/stream"
@@ -129,6 +185,13 @@ def check_evidence_binding(page):
     submit(question)
     assert page.locator("#page").text_content() == response["page"]
     assert "合成" not in page.inner_text("#result-title")
+    submit(question, dict(response, page=response["page"] + "\ud800"))
+    page.click("#download")
+    assert "复制完整报告" in page.inner_text("#action")
+    text_page = response["page"] + "\r\n  证据 🧾\t\n"
+    submit(question, dict(response, page=text_page, model_note="单列的模型服务提示"))
+    assert page.locator("#model").is_visible()
+    download_report(page, text_page)
     check_stream(page, question, response)
 
 
@@ -192,7 +255,7 @@ def check_stream(page, question, response):
     }""")
     page.click("#submit")
     page.evaluate("text => streams[0].send(text)", progress.decode())
-    page.wait_for_function("document.querySelector('#status').textContent === '复核中'")
+    page.wait_for_function("() => document.querySelector('#status').textContent === '复核中'")
     page.evaluate("text => streams[0].send(text)", final.decode())
     # 编辑后立即重新提交。上一份核查的清理不得把新提交标记为已结束。
     page.evaluate("""question => {
@@ -203,7 +266,7 @@ def check_stream(page, question, response):
     }""", question)
     assert page.evaluate("streams.length === 2 && streams[0].signal.aborted")
     page.evaluate("text => streams[1].send(text)", progress.decode() + final.decode())
-    page.wait_for_function("document.querySelector('#status').textContent === '复核中'")
+    page.wait_for_function("() => document.querySelector('#status').textContent === '复核中'")
     assert page.locator("#submit").is_disabled()
     assert page.locator("#result").is_hidden()
     page.evaluate("streams[1].controller.close()")
@@ -282,12 +345,12 @@ def check_metric_details(page, posts):
     }""")
     for close in [False, True]:
         show.click()
-        page.wait_for_function("!!window.finishDigest")
+        page.wait_for_function("() => !!window.finishDigest")
         if close:
             page.get_by_role("button", name="关闭", exact=True).click()
         else:
             page.fill("#find", "roe")
-        page.wait_for_function("window.detailSignal.aborted")
+        page.wait_for_function("() => window.detailSignal.aborted")
         page.evaluate("() => { window.finishDigest(); delete window.finishDigest; }")
         assert detail.is_hidden() and not page.text_content("#metricPage")
         if not close:
@@ -347,6 +410,7 @@ def check_pagination(page, posts):
     assert rows.count() == 1 and rows.first.locator("small").inner_text() == "49"
     page.click('[data-filter="INCONSISTENT"]')
     assert pages.is_hidden() and rows.first.locator("small").inner_text() == "50"
+    download_report(page, response["page"])
     assert page.locator("#evidence").text_content() == proof
     page.click("#copy")
     page.wait_for_function("async text => (await navigator.clipboard.readText()) === text", arg=response["page"])
@@ -364,9 +428,11 @@ def check_pagination(page, posts):
     assert page.locator("#page").text_content() == response["page"]
     pages.evaluate("el => el.scrollIntoView()")
     capture(page, "pagination-phone")
+    download_report(page, response["page"])
     assert len(posts) == before
     page.fill("#text", "新的草稿")
     assert pages.is_hidden() and not rows.count()
+    assert page.locator("#download").is_hidden()
 
 
 def check_replay(page, url, key, posts):
@@ -395,7 +461,7 @@ def check_replay(page, url, key, posts):
     assert all(method == "GET" and "text=" not in target for method, target in requests)
     # 令牌失效后后退，重新鉴权不能带回刚才那条链接的草稿。
     opened.goto(url + "#bytes=3&text=abc")
-    opened.wait_for_function("document.querySelector('#text').value === 'abc'")
+    opened.wait_for_function("() => document.querySelector('#text').value === 'abc'")
     opened.route("**/verify/stream", lambda route: route.fulfill(
         status=401, json={"detail": "请重新输入令牌"}
     ), times=1)
@@ -419,17 +485,17 @@ def check_replay(page, url, key, posts):
         url + "#text=%00&bytes=1", url + "#text=%20", url + "#text=" + "a" * 8001,
     ]:
         page.goto(bad)
-        page.wait_for_function("location.hash === ''")
+        page.wait_for_function("() => location.hash === ''")
         assert "复算链接不完整" in page.inner_text("#status")
         assert page.locator("#result").is_hidden()
         assert not page.input_value("#text") and page.locator("#submit").is_disabled()
 
     page.goto(url + "#" + urlencode({"text": draft}))
-    page.wait_for_function("location.hash === ''")
+    page.wait_for_function("() => location.hash === ''")
     assert page.input_value("#text") == draft
     assert "旧版" in page.inner_text("#status") and "长度" in page.inner_text("#status")
     page.goto(link)
-    page.wait_for_function("location.hash === ''")
+    page.wait_for_function("() => location.hash === ''")
     assert page.input_value("#text") == draft
     assert "旧版" not in page.inner_text("#status")
     assert page.evaluate("!JSON.stringify(history.state).includes('贵州茅台')")
@@ -437,11 +503,11 @@ def check_replay(page, url, key, posts):
     page.click("#submit")
     page.wait_for_selector("#result")
     page.evaluate("history.back()")
-    page.wait_for_function("!document.querySelector('#text').value")
+    page.wait_for_function("() => !document.querySelector('#text').value")
     assert page.locator("#result").is_hidden()
     page.fill("#text", "当前历史项的草稿")
     page.evaluate("history.forward()")
-    page.wait_for_function("!document.querySelector('#text').value")
+    page.wait_for_function("() => !document.querySelector('#text').value")
     assert len(posts) == before + 1
 
 
@@ -477,6 +543,7 @@ def check(browser, url, key):
     original = page.locator("#page").text_content()
     assert "不一致" in original
     capture(page, "result")
+    check_download_fallback(page, original)
 
     page.click('[data-filter="INCONSISTENT"]')
     assert page.locator("#claims button").count() == 1

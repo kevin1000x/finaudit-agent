@@ -12,6 +12,7 @@
   <symbol id="doc" viewBox="0 0 24 24"><path d="M13 3H5v18h14V9l-6-6v6h6M9 13h6m-6 4h4"/></symbol>
   <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
   <symbol id="copyIcon" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16H3V3h13v1"/></symbol>
+  <symbol id="downloadIcon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
   <symbol id="erase" viewBox="0 0 24 24"><path d="m4 16 10-13 7 6-10 12H9l-5-5ZM9 10l7 5M4 21h16"/></symbol>
   <symbol id="book" viewBox="0 0 24 24"><path d="M4 18V5a2 2 0 0 1 2-2h13v14H6a2 2 0 0 0 0 4h13M16 17v4M8 8h7M8 12h4"/></symbol>
   <symbol id="chain" viewBox="0 0 24 24"><path d="m9 15 6-6M7 11l-3 3a4.25 4.25 0 0 0 6 6l3-3m-2-10 3-3a4.25 4.25 0 0 1 6 6l-3 3"/></symbol>
@@ -75,6 +76,7 @@
       <h2 id="result-title">核查结果</h2>
       <div class="group">
         <button id="copy"><svg aria-hidden="true"><use href="#copyIcon"/></svg>复制完整报告</button>
+        <button id="download" type="button" title="UTF-8 纯文本（.txt）"><svg aria-hidden="true"><use href="#downloadIcon"/></svg>下载完整报告</button>
         <button id="share"><svg aria-hidden="true"><use href="#chain"/></svg>生成复算链接</button>
       </div>
     </div>
@@ -155,6 +157,7 @@
   <h2 id="guide-title">核查说明</h2>
   <p>尽量写清公司简称或六位代码、年份和指标。数字声明会逐条判定，提问则直接展示带证据的答案。</p>
   <p>只有覆盖范围内已核验的字段才能用于计算。合成样例的公司和金额均为虚构。遇到口径未声明、数据不足或无法判定时，请查看单条理由。</p>
+  <p>下载的 TXT 文件包含所有页的完整报告原文，可能含输入和证据，请妥善保管。单列的模型服务提示不会写入文件。</p>
   <p>按 Ctrl 或 ⌘ 加回车提交。复算链接只预填原文，不会自动提交。不同数据或模型配置可能产生不同结果。</p>
   <form method="dialog"><button autofocus class="primary">知道了</button></form>
 </dialog>

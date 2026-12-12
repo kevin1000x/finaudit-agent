@@ -172,6 +172,8 @@ dialog p { margin: 1rem 0; color: var(--muted); }
   #count { padding-bottom: 4px; }
   #examples { margin-top: 20px; }
   .heading button, #filters button, #pager button { padding-inline: 9px; font-size: .83rem; }
+  .heading .group { width: 100%; gap: 6px; }
+  .heading button { flex: 1; flex-direction: column; gap: 4px; padding-inline: 2px; }
   #pager .group { width: 100%; justify-content: space-between; }
   #evidence { padding: 10px; }
   pre { font-size: .86rem; }

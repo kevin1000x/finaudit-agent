@@ -2,6 +2,7 @@
 
 import io
 import json
+from html.parser import HTMLParser
 from http.client import HTTPResponse
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -97,6 +98,32 @@ def test_assets_do_not_contain_credentials_and_data_requires_token(monkeypatch):
     payload = {"text": QUESTION}
     assert request("/verify/stream", payload, key="wrong")[0] == 401
     assert request("/verify/stream", payload, key=key)[0] == 200
+
+
+def test_report_download_is_an_explicit_local_action_hidden_before_verification():
+    class Actions(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.hidden_report = False
+            self.can_download = False
+
+        def handle_starttag(self, tag, attrs):
+            attr = dict(attrs)
+            if tag == "article":
+                self.hidden_report = "hidden" in attr
+            if tag == "button" and attr.get("id") == "download":
+                self.can_download = self.hidden_report and attr.get("type") == "button"
+                assert "formaction" not in attr
+            if self.hidden_report:
+                assert "download" not in attr
+
+        def handle_endtag(self, tag):
+            if tag == "article":
+                self.hidden_report = False
+
+    actions = Actions()
+    actions.feed(request("/")[2].decode("utf-8"))
+    assert actions.can_download
 
 
 def test_bad_input_never_starts_a_stream():
