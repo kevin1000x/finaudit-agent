@@ -71,6 +71,100 @@ def test_百分数按百分之一折算并带上末位容差():
     assert got.tolerance == Decimal("0.0005")
 
 
+# --------------------------------------------------------------------------
+# 正负号（`N-103`）：认不出的负号会被丢掉，于是「-50.6%」被当成 50.6% 判成一致。
+# 前三个测试原写在 `wip/first-review-20261213`（`a0863af`），2026-12-15 移植。
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sign", ["−", "﹣", "－", "负", "- ", "− "])
+def test_复制负号不翻转结论且保留原文(sign, monkeypatch):
+    monkeypatch.setattr(api, "_provider", lambda: None)
+    status, result = api.verify_endpoint({"text": (
+        f"贵州茅台 2023 年归母净利率 {sign}50.6%，"
+        f"万华化学 2019 年营业收入同比增长率 {sign}6.57％。"
+    )})
+    assert status == 200
+    wrong, right = result["report"]["claims"]
+    assert wrong["verdict"] == "INCONSISTENT"
+    assert Decimal(wrong["stated_value"]) == Decimal("-0.506")
+    assert right["verdict"] == "CONSISTENT"
+    assert Decimal(right["stated_value"]) == Decimal("-0.0657")
+    assert right["stated_text"] == sign + "6.57％"
+    assert sign + "6.57％" in result["page"]
+
+
+@pytest.mark.parametrize("token", ["–50.6%", "— 50.6%", "(50.6%)", "（50.6%）", "±50.6%", "负-50.6%"])
+def test_正负不明不猜数也不降为问答(token, registry, source):
+    text = f"贵州茅台 2023 年归母净利率 {token}"
+    report = read_input(text, registry, source=source)
+    assert report.read_as is ReadAs.STATEMENT
+    claim, = report.claims
+    assert claim.verdict is Verdict.NOT_COVERED
+    assert claim.text == text and "正负" in claim.reason
+    assert claim.to_dict()["stated_value"] is None
+
+
+def test_带符号金额仍按原末位和单位比较():
+    got = stated_value("营业收入 ﹣ 1,477.50 亿元")
+    assert got is not None and got.text == "﹣ 1,477.50 亿元"
+    assert got.value == Decimal("-147750000000")
+    assert got.tolerance == Decimal("500000")
+
+
+@pytest.mark.parametrize("sign", ["+", "＋", "﹢"])
+def test_全角与小号正号照常比较且保留原文(sign, registry, source):
+    """正号也有全角和小号写法。认不出时它被丢掉，报告里的原文也跟着少一个字。"""
+    claim, = read_input(f"贵州茅台 2023 年归母净利率 {sign}50.6%", registry, source=source).claims
+    assert claim.verdict is Verdict.CONSISTENT
+    assert claim.stated.text == sign + "50.6%"
+
+
+def test_正负不明的一句照样立下主体与期间供后句承接(registry, source):
+    """不核的只是那个数。这一句写下的公司和年份仍然是后一句承接的来源。"""
+    first, second = read_input(
+        "贵州茅台 2023 年归母净利率 (50.6%)，毛利率 91.96%", registry, source=source
+    ).claims
+    assert first.verdict is Verdict.NOT_COVERED and first.stated is None
+    assert second.verdict is Verdict.CONSISTENT
+    assert second.inherited.startswith("主体 600519、期间 2023 年")
+
+
+@pytest.mark.parametrize("heading, blocked", [
+    ("母公司报表", "前面的口径限定尚未确认"),
+    ("第三季度", "前文期间限定不能直接按本年或期末取数"),
+])
+def test_正负不明的一句也消耗掉标题限定(heading, blocked, registry, source):
+    """标题的限定约束紧随其后、写全公司与年份的那一句，不越过它落到再下一句。
+
+    这一句没去问，限定是否成立不知道 ⇒ 与问了被拒同样处理：挡住后句的承接。
+    """
+    _, unclear, after = read_input(
+        heading + "\n贵州茅台 2023 年归母净利率 (50.6%)\n毛利率 91.96%", registry, source=source
+    ).claims
+    assert unclear.verdict is Verdict.NOT_COVERED and unclear.stated is None
+    assert after.verdict is Verdict.NOT_COVERED and blocked in after.reason
+
+
+@pytest.mark.parametrize("sign", ["-", "－", "﹣", "负", "+", "＋", "﹢"])
+def test_单位标题下带符号的六位数仍是金额而不是代码(sign, registry, source):
+    """标题给了单位、六位数紧跟指标名时，它是金额，不是股票代码（`intent._CONNECTORS`）。
+    符号认不出时它被当成代码遮掉，整段降成了提问 —— 一条声明一个判定都没有。"""
+    report = read_input(f"金额单位：万元\n贵州茅台 2023 年营运资金{sign}176474", registry, source=source)
+    assert report.read_as is ReadAs.STATEMENT
+    _, claim = report.claims
+    assert claim.verdict is Verdict.INCONSISTENT
+    expected = Decimal("1764740000") * (-1 if sign in "-－﹣负" else 1)
+    assert Decimal(claim.to_dict()["stated_value"]) == expected
+
+
+def test_列表序号与金额并列时仍按多个数拒答(registry, source):
+    """「（1）」的 1 紧跟括号，也算正负不明；但这句还有别的数，说「不止一个数」更对得上。"""
+    claim, = read_input("（1）贵州茅台 2023 年营业收入 1,505.6 亿元", registry, source=source).claims
+    assert claim.verdict is Verdict.NOT_COVERED
+    assert "不止一个数" in claim.reason
+
+
 def test_逗号分组的数不被切成两个数():
     """`1,477.5` 切成 `1` 与 `477.5` 时两个都是假的。"""
     got = stated_value("营业收入 1,477.5 亿元")

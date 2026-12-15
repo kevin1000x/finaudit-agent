@@ -46,7 +46,7 @@ from .qualifiers import (
     PERIOD_WORDS, annotation_parts, heading_basis, is_basis_note, is_display_note, period_marker, separate_scope, source_name_conflict,
 )
 from .quantities import (
-    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, UNIT_PATTERN,
+    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, SIGNS, UNIT_PATTERN,
     ColumnLabels, UnitHeading, amount_labels, comparison_text, compound_amount, compound_ratio, foreign_currency,
     join_currency_lines, normalize_unit, ratio_labels, ratio_prefix,
 )
@@ -142,17 +142,32 @@ _SPACED_COMMA = re.compile(
 #: 数值。**逗号分组**（`1,477`）要在小数点之前一并吃掉，
 #: 否则 `1,477.5` 会被切成 `1` 与 `477.5` 两个数 —— 两个都是假的。
 _NUMBER = re.compile(
-    r"(?<![\d.．])((?:[-−－负+]\s*)?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:[.．]\d+)?|[.．]\d+))"
+    r"(?<![\d.．])((?:[" + SIGNS + r"]\s*)?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:[.．]\d+)?|[.．]\d+))"
     r"\s*(" + UNIT_PATTERN + ")?", re.IGNORECASE,
 )
-_NUMERIC_TRANSLATION = str.maketrans({"−": "-", "－": "-", "负": "-", "．": ".", ",": "", " ": ""})
+# 只在 Decimal 入参里换字形，证据里的原文不变。
+_NUMERIC_TRANSLATION = str.maketrans({
+    "−": "-", "－": "-", "﹣": "-", "负": "-", "＋": "+", "﹢": "+", "．": ".",
+    ",": "", " ": "", "\t": "", "\n": "", "\r": "",
+})
+#: 🔴 **正负不明，不猜**（`N-103`）。数紧跟在下面这些字符之后时不取它：
+#: 已经吃进一个符号、前面还有一个（「负-50.6%」）；破折号（「–50.6%」可能是
+#: 负号，也可能是破折号）；± / ∓；会计括号（「(50.6%)」在报表里常表示负数）。
+#: 原先这些字符被跳过，数按正数去比 ——「归母净利率 –50.6%」判成「一致」，
+#: 正是本仓反复点名的那种看起来完全正常的错判定。
+_UNCLEAR_SIGN = re.compile(r"[" + SIGNS + r"‐‑‒–—―﹘±∓(（]\s*$")
+# 「等值」与 `_NON_EQUALITY` 的拒判同一类说法（`test_claim_safety` 钉着括号这一格）。
+_UNCLEAR_SIGN_REASON = (
+    "数值前的符号或括号使正负不明确，这不是一个能直接比较的等值声明。"
+    "请确认后用一个 + 或 - 标明正负，再核查。"
+)
 # 仅作拒判。当前五态中的一致与不一致比较的是单个等值声明。
 _NON_EQUALITY = re.compile(
     r"[<>＜＞≥≤≠≧≦]|!\s*=|超过|超出|高于|低于|多于|少于|大于|小于|至少|至多|"
     r"不及|不足|不到|不满|不超|不等于|不为|不是|并非|未达|以上|以下|以内|以外|"
     r"高出|低过|[较比](?:同行业?|行业|同业|预算|预期)(?:平均)?(?:水平|值)?[高低多少]|"
-    r"[上下]限|[%％‰]多|(?:超|破|不止|最[多少]|接近|逼近)(?=[-−－负+]?[\d.．])|"
-    r"突破|逾|[（(]\s*[-−－负+]?\s*[\d.．]|[\d%％‰元万亿天]\s*(?:至|到|[~～])"
+    r"[上下]限|[%％‰]多|(?:超|破|不止|最[多少]|接近|逼近)(?=[" + SIGNS + r"]?[\d.．])|"
+    r"突破|逾|[（(]\s*[" + SIGNS + r"]?\s*[\d.．]|[\d%％‰元万亿天]\s*(?:至|到|[~～])"
 )
 
 
@@ -218,7 +233,7 @@ _DELTA_WORDS = (
 _CHANGE_AT_VALUE = re.compile(
     r"(?<![无未])(?:变[动化](?:幅度|率|额|量)?|[涨跌增降]幅|增速|回升|[上下][行调]|"
     r"收窄|扩大|缩小|增减|增厚|扩张|[涨跌升降增减])"
-    r"(?=(?:[（(]?[%％‰])?[）)]?(?:为|是|达|了|[:：=])?(?:约为?)?[-−－负+]?[\d.．])"
+    r"(?=(?:[（(]?[%％‰])?[）)]?(?:为|是|达|了|[:：=])?(?:约为?)?[" + SIGNS + r"]?[\d.．])"
 )
 
 
@@ -325,6 +340,8 @@ def numbers_in(text: str, registry=None) -> list:
 
 
 def _as_stated(m, *, unit_override=None, prefix_sign="", original=None):
+    if _UNCLEAR_SIGN.search(m.string, 0, m.start()):
+        return None
     raw = m.group(1)
     unit = unit_override or (normalize_unit(m.group(2)) if m.group(2) else None)
     try:
@@ -368,7 +385,7 @@ def _apply_units(stated, number, seg, qualified, heading: UnitHeading, metric_id
     prefix = ratio_prefix(qualified, number.start())
     if prefix:
         # 「百分之91.96%」重复声明倍率。「负百分之-91.96」有两个符号。
-        if prefix.conflict or stated.unit or (prefix.sign and number[1][0] in "-−－负+"):
+        if prefix.conflict or stated.unit or (prefix.sign and number[1][0] in SIGNS):
             return stated, True, inherited
         ratios += (prefix.symbol,)
 
@@ -396,7 +413,7 @@ def _apply_units(stated, number, seg, qualified, heading: UnitHeading, metric_id
 
 
 def stated_value(text: str):
-    """这句话里**第一个**用户写下的数，没有就返回 `None`。
+    """这句话里**第一个**用户写下的数，没有或正负不明就返回 `None`。
 
     只用来回答「这句话里有没有一个待核的数」（`D-041` §1 的读法判据）。
     **要判定一条声明时不要用它**，用 `numbers_in()` —— 见那个函数的抬头，
@@ -427,14 +444,14 @@ def _says_change(seg: str, alias) -> str | None:
 # PDF 换行可能恰好落在数与单位、范围或比较限定词之间。
 _CONTINUATION = re.compile(
     r"(?<=\d)\n(?=" + HEADING_UNIT + r")"
-    r"|(?<=[\d%％‰‱成元万亿天倍次币])\n(?=[~～至到]\s*(?:[百千万]分之)?[-−－负+\d.])"
-    r"|(?<=[~～至到])\n(?=(?:[百千万]分之)?[-−－负+\d.])",
+    r"|(?<=[\d%％‰‱成元万亿天倍次币])\n(?=[~～至到]\s*(?:[百千万]分之)?[" + SIGNS + r"\d.])"
+    r"|(?<=[~～至到])\n(?=(?:[百千万]分之)?[" + SIGNS + r"\d.])",
     re.IGNORECASE,
 )
 # 断行可在连接词任意一侧。下一行以代码或年份开头时，短横线可能是列表符号。
 _WRAPPED_RANGE = re.compile(
     r"(?<=[\d%％‰‱成元万亿天倍次币])\s*(?:以\s*(?=[上下内外])|"
-    r"(?:[-－−–—]{1,2}|[和与])\s*(?=(?:[百千万]分之)?(?:[-−－负+] ?)?"
+    r"(?:[-－−–—]{1,2}|[和与])\s*(?=(?:[百千万]分之)?(?:[" + SIGNS + r"] ?)?"
     r"(?!(?:19|20|１９|２０)\d{2} ?(?:年|[QＱ] ?[1-4１-４]|[HＨ] ?[12１２]|"
     r"(?:[-－./．／] ?\d{1,2} ?){2}(?!\d)))"
     # 600309.SH 是代码。点后接数字才是小数，明示单位的六位数或八位数仍作区间端点。
@@ -507,6 +524,11 @@ class _Blocked:
     """
 
     why: str
+
+
+# 标题限定被一条声明消耗、却没能确认时挡住后句承接的两种说法。问了被拒与没去问共用。
+_SCOPE_UNCONFIRMED = "前面的口径限定尚未确认，请同时写明主体和期间"
+_PERIOD_QUALIFIED = "前文期间限定不能直接按本年或期末取数"
 
 
 #: 指标名前面出现时，**单独成不了一个主体**的词：指代、连接、同一期间的限定。
@@ -661,6 +683,18 @@ def _compare(stated: StatedValue, actual: Decimal) -> tuple[bool, str]:
         return ok, f"{prefix} {value}，按声明精度允许的区间为 {interval}"
 
 
+def _several_numbers(extra: list) -> tuple:
+    """一句里剩下不止一个数时的拒答。`_judge()` 与正负不明的那一支共用。"""
+    别的 = "、".join(m.group(0).strip() for m in extra)
+    return (
+        Verdict.NOT_COVERED,
+        "这句话里不止一个数（还有 " + 别的 + "），"
+        "我判不出要核的是哪一个 —— 区间（「在 4.5~5.0 之间」）与"
+        "并列（「分别是 a 和 b」）都长这样。挑一个来核会得出一个"
+        "看起来正常的错判定，所以不挑。一句一个数再试一次。",
+    )
+
+
 def _judge(
     answer: Answer,
     stated: StatedValue,
@@ -680,14 +714,7 @@ def _judge(
             "「" + 词 + "」指向比年度更细的期间。本系统只能核查年度值。",
         )
     if extra:
-        别的 = "、".join(m.group(0).strip() for m in extra)
-        return (
-            Verdict.NOT_COVERED,
-            "这句话里不止一个数（还有 " + 别的 + "），"
-            "我判不出要核的是哪一个 —— 区间（「在 4.5~5.0 之间」）与"
-            "并列（「分别是 a 和 b」）都长这样。挑一个来核会得出一个"
-            "看起来正常的错判定，所以不挑。一句一个数再试一次。",
-        )
+        return _several_numbers(extra)
     if "分别" in seg and "," in stated.text:
         return Verdict.NOT_COVERED, "无法区分并列数值与千分位分组，请将每个金额写为单独的声明。"
     if _NON_EQUALITY.search(comparison_text(_mask(seg))):
@@ -919,12 +946,13 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         生主体 = _subject_written(seg, registry) if own_e is None else None
         相对 = period_marker(seg)
         范围 = separate_scope(seg)
-        分母 = heading_basis(seg, registry) if stated is None else None
+        # 标题行看的是「这一句没有数」，不是「没取到数」：正负不明的那一句是声明，不是标题。
+        分母 = heading_basis(seg, registry) if not 找到 else None
         if 分母 and 分母 != "分母" and "".join(seg.split()) in (分母, f"（{分母}）", f"({分母})"):
             # 纯限定短语不构成新主体。有任何额外文字时保留主体边界检查。
             生主体 = None
 
-        column = column_for(seg) if stated is None else None
+        column = column_for(seg) if not 找到 else None
         if column is not None:
             column.note_units(hints)
             if column.complete:
@@ -980,6 +1008,22 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
                 column = ColumnLabels()
         heading.advance(seg, own_e, own_p, column=column)
         heading.bind(下一主体, 下一期间)
+        if stated is None and 找到:
+            # 有数，但正负不明（`N-103`）：不猜数，也不当成没写数 —— 那会把一条声明
+            # 降成「不是可核声明」。这一句写下的主体与期间照样立下，供后句承接。
+            # 它没去问，标题限定成立与否不知道 ⇒ 与问了被拒同样处理，并且消耗掉。
+            if 口径限定:
+                下一主体 = 下一期间 = _Blocked(_SCOPE_UNCONFIRMED)
+            elif 期间限定:
+                下一期间 = _Blocked(_PERIOD_QUALIFIED)
+            口径限定.clear()
+            期间限定.clear()
+            ctx_entity, ctx_period = 下一主体, 下一期间
+            verdict, reason = (
+                _several_numbers(extra) if extra else (Verdict.NOT_COVERED, _UNCLEAR_SIGN_REASON)
+            )
+            claims.append(Claim(text=seg, verdict=verdict, reason=reason))
+            continue
         if stated is None:
             口径限定.extend(word for word in (范围, 分母) if word)
             期间限定.extend(word for word in (相对, 非年度) if word)
@@ -1078,10 +1122,10 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         if answer.refused and answer.refusal.get("source") == "answer:主体标注":
             下一主体 = _Blocked("前一句的公司标注与登记主体无法核对，请重新写明公司")
         elif answer.refused and 口径限定:
-            下一主体 = 下一期间 = _Blocked("前面的口径限定尚未确认，请同时写明主体和期间")
+            下一主体 = 下一期间 = _Blocked(_SCOPE_UNCONFIRMED)
         elif 期间限定:
             # 一年中的季度只影响期间，下一句写明年度仍可以沿用同一家公司。
-            下一期间 = _Blocked("前文期间限定不能直接按本年或期末取数")
+            下一期间 = _Blocked(_PERIOD_QUALIFIED)
         口径限定.clear()
         期间限定.clear()
         ctx_entity, ctx_period = 下一主体, 下一期间
