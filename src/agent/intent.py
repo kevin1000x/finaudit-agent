@@ -39,7 +39,7 @@ from semantic_layer.resolve import Refusal, RefusalCode, Registry
 from .periods import _PERIOD, sub_annual_period
 from .qualifiers import denominator_conflict, is_display_note, period_marker, separate_scope
 from .quantities import (
-    AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_heading, currency_prefix, declares_yuan, foreign_currency,
+    AMOUNT_METRICS, HEADING_UNIT, SIGNS, amount_labels, currency_heading, currency_prefix, declares_yuan, foreign_currency,
     parenthetical_unit, ratio_heading, ratio_labels, ratio_prefix,
 )
 
@@ -53,7 +53,9 @@ _DOTTED_CODE = re.compile(r"(?<![a-zａ-ｚ\d_])(?:SH|SZ|BJ)\.\d{6}(?![a-zａ-�
 _QUANTITY = re.compile(r"\s*" + HEADING_UNIT, re.IGNORECASE)
 
 
-_CONNECTORS = " \t为是约达:：=正负+-−－"
+# 符号取 `quantities.SIGNS`（`N-103`）：原先少了「﹣」「＋」「﹢」，单位标题下
+# 「营运资金﹣176474」的六位数被当成股票代码遮掉，整段降成提问。
+_CONNECTORS = " \t为是约达:：=正" + SIGNS
 _VALUE_SUFFIX = re.compile(r"\s*(?:左右|附近|上下|以[上下内外]|吗|整)")
 _VALUE_NOTE = re.compile(r"\s*[（(]([^（）()]+)[）)]")
 _VALUE_END = re.compile(r"\s*(?:[.．。！？?!]\s*)?$")

@@ -4,6 +4,13 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 
+#: 数前的正负号。**判断「数前有没有符号」的地方都用这一份**（`N-103`）：
+#: 原先各处各写一份 `-−－负+`，「﹣」「＋」「﹢」这些复制粘贴来的字形没收进去，
+#: 符号就被丢掉，「﹣50.6%」被当成 50.6% 判成一致；而判「变动」的那一处同样不认，
+#: 「变动﹣91.96%」也被当成水平值去比。破折号、±、会计括号不在这里 —— 它们让正负
+#: 不明，见 `verify.py` 的 `_UNCLEAR_SIGN`。`-` 必须排第一，放进字符类才是字面量。
+SIGNS = "-−－﹣负+＋﹢"
+
 AMOUNT_METRICS = frozenset({
     "free_cash_flow", "net_working_capital", "net_profit_attributable_excl_nonrecurring",
 })
@@ -89,12 +96,12 @@ _TAG = re.compile(
 _AMOUNT = re.compile(
     # 「亿元 美元汇率稳定」里的第二个币种修饰汇率。「亿元 美元计价」仍有币种冲突。
     rf"\d{_MULTIPLE}({_FX})|\d{_MULTIPLE}元({_FX})(?!汇率)"
-    rf"|(?<![a-zａ-ｚ])({_FX})(?=(?:为|是|约为?|:|：|=)?[-−－负+]?[\d.．])",
+    rf"|(?<![a-zａ-ｚ])({_FX})(?=(?:为|是|约为?|:|：|=)?[{SIGNS}]?[\d.．])",
     re.IGNORECASE,
 )
 _RMB = re.compile(
     rf"(?:{_LABEL}|\d{_MULTIPLE}元?){_YUAN}|[（(]{_YUAN}[）)]|^{_YUAN}元?$"
-    rf"|{_YUAN}(?=[-−－负+]?\d)|(?:以|按){_YUAN}(?=计|结算)", re.IGNORECASE,
+    rf"|{_YUAN}(?=[{SIGNS}]?\d)|(?:以|按){_YUAN}(?=计|结算)", re.IGNORECASE,
 )
 
 
@@ -139,7 +146,9 @@ _RATE_HEAD = r"(?:(?:比例)?单位[:：为是=]?)"
 _RATE_ONLY = re.compile(rf"[（(]?{_RATE_HEAD}?({_RATE})[）)]?", re.I)
 _RATE_IN_PARENS = re.compile(rf"[（(]{_RATE_HEAD}?{_RATE}[）)]", re.I)
 _RATE_LABEL = re.compile(rf"(?:[（(]{_RATE_HEAD}?|{_RATE_HEAD})({_RATE})", re.I)
-_RATE_PREFIX = re.compile(r"([-−－–负+](?:\s*的)?\s*)?([百千万])\s*分\s*之\s*$")
+# 「–百分之」的短破折号按负号读（`ratio_prefix` 里换成 `-`），是云端分支定下、有测试钉住的；
+# 裸数前的同一个字符则按正负不明拒判（`verify._UNCLEAR_SIGN`）。两处口径不一，待操作者定（`N-103`）。
+_RATE_PREFIX = re.compile(rf"([{SIGNS}–](?:\s*的)?\s*)?([百千万])\s*分\s*之\s*$")
 _RATE_CHANGE = re.compile(rf"[（(]{_RATE_HEAD}?{_RATE}[）)]|[百千万]分之", re.I)
 _RATE_CONFLICT = re.compile(
     r"[\d.．](?:[%％‰‱]|成|倍)(?:[%％‰‱元倍]|万元|亿元)"
@@ -191,7 +200,7 @@ def ratio_prefix(text: str, at: int) -> RatioPrefix | None:
     sign = match[1][0] if match[1] else ""
     symbol = {"百": "%", "千": "‰", "万": "‱"}[match[2]]
     prior = "".join(before[:match.start()].split())
-    conflict = bool(re.search(r"(?:[十百千万亿]|分之|[−－–负+%-])$", prior))
+    conflict = bool(re.search(rf"(?:[十百千万亿]|分之|[{SIGNS}–%])$", prior))
     return RatioPrefix(left + match.start(), symbol, "-" if sign == "–" else sign, conflict)
 
 
@@ -313,7 +322,7 @@ _SUFFIX_BREAK = re.compile(
     rf"|(?<=\d)\n(?=[（(](?:{_LABEL})?{_YUAN_SCALE}[）)](?:$|[。；;，]))", re.IGNORECASE,
 )
 _PREFIX_BREAK = re.compile(
-    rf"(?<![a-zａ-ｚ:：])({_FX})\n(?=[-−－负+]?(?!\d{{6}}(?!\d)|(?:19|20)\d{{2}}年)\d)", re.IGNORECASE,
+    rf"(?<![a-zａ-ｚ:：])({_FX})\n(?=[{SIGNS}]?(?!\d{{6}}(?!\d)|(?:19|20)\d{{2}}年)\d)", re.IGNORECASE,
 )
 
 
