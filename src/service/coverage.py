@@ -19,11 +19,11 @@
 ⚠️ **覆盖面的上限是「核对过的」，不是「抽得出的」。**
 磁盘上有三份年报 PDF，但只有两家逐字段核对过，所以只有两家在清单里。
 
-## 🔴 「真实 / 合成」这条线由**文件自己**说了算，不由目录说了算
+## 真实年报须同时满足目录和数据源条件
 
 按目录贴标签是 `N-42` 的形状：往 `data/extracted/` 放一份合成文件，
 它就会被标成年报原文，而页面上没有一处露得出来。
-⇒ 判据在 `_scan()`：`meta.kind == "real"` **且**给得出 64 位 PDF 指纹。
+`FixtureSource` 与覆盖清单共用同一判据，目录允许、`meta.kind == "real"` 且有 64 位十六进制 PDF 指纹。
 认不出就当合成 —— 把真实说成合成只是保守，反过来是这个项目最不能犯的错（`D-010`）。
 
 ## ⚠️ 本模块的字符串会被**原样印在纯文本证据页与网页上**
@@ -34,16 +34,19 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+
+from agent.answer import FixtureSource
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 #: 找数据源的地方，按优先级。**这是本模块唯一的「配置」，而且它是常量。**
 #: 加一个目录进来就等于扩大覆盖面，那是要写在这里、能被 review 的一行。
 SOURCE_DIRS = (
-    # 真实抽取结果落盘之后放这儿。今天它不存在 —— 见模块 docstring 与 `N-61`。
+    # 只含已核验的公开年报导出。
     ("real", REPO_ROOT / "data" / "extracted"),
     # 合成夹具。**永远标成合成**，不许当成真实覆盖面。
     ("synthetic", REPO_ROOT / "eval" / "frozen-01" / "fixtures"),
@@ -72,61 +75,47 @@ class Row:
         }
 
 
-def _scan(nature: str, directory: Path) -> list:
-    """一个目录里所有 `*.yaml` 数据源声明了哪些 (公司, 年份)。
+def source_paths() -> list[Path]:
+    return [
+        path for _, directory in SOURCE_DIRS if directory.is_dir()
+        for path in sorted(directory.glob("*.yaml"))
+    ]
 
-    读不动的文件**跳过并不报错**：覆盖面少列一行是保守方向，
-    而抛异常会让整个 `/coverage` 挂掉 —— 那反而让人看不到还剩什么能用。
 
-    🔴 **`nature` 以文件自己的 `meta.kind` 为准，不以它落在哪个目录为准。**
-    传进来的 `nature` 只是这个目录的**声称**。二者不一致时取保守的那个：
-    「合成」。这是 `N-42` 那个形状 —— 一道门扫的集合必须等于它声称在检查的集合；
-    按目录贴标签的话，往 `data/extracted/` 里放一份合成文件就会被标成真实数据，
-    而那正是这个项目最不能犯的错（`D-010`）。
-    """
+@lru_cache(maxsize=None)
+def read_source(path: Path, allow_real: bool = True) -> FixtureSource | None:
+    """清单和答题共用快照。跳过无法解码的来源，其他文件仍可独立核查。"""
     import yaml
 
-    if not directory.is_dir():
-        return []
-    out: list = []
-    for path in sorted(directory.glob("*.yaml")):
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except Exception:
-            continue
-        meta = data.get("meta") or {}
-        fixture_id = meta.get("fixture_id") or path.stem
-        # 自称真实还要给得出 PDF 指纹（64 位十六进制）—— 与 `FixtureSource` 同一条判据。
-        claims_real = meta.get("kind") == "real" and len(str(meta.get("source_pdf_sha256") or "")) == 64
-        # ⚠️ 写成局部变量，**不要覆盖 `nature` 这个参数** ——
-        # 覆盖了的话第一份文件的判定会漏给后面所有文件。
-        this = "real" if (nature == "real" and claims_real) else "synthetic"
-        # 简称只在真实数据上取。合成夹具里的「华鑫科技」是虚构的，
-        # 显示成公司名等于请人去搜一家不存在的公司 —— 而它在页面上和真公司长得一样。
-        name = str(meta.get("short_name") or "") if this == "real" else ""
-        for row in data.get("rows") or []:
-            code, year = row.get("stock_code"), row.get("fiscal_year")
-            if code is None or year is None:
-                continue
-            try:
-                out.append(Row(this, str(fixture_id), str(code), int(year), name))
-            except (TypeError, ValueError):
-                continue
-    return out
+    try:
+        return FixtureSource(path, allow_real=allow_real)
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        return None
 
 
-@lru_cache(maxsize=1)
+def sources(paths) -> tuple[FixtureSource, ...]:
+    files = []
+    for path in map(Path, paths):
+        allow_real = all(nature == "real" for nature, folder in SOURCE_DIRS if folder == path.parent)
+        source = read_source(path, allow_real)
+        if source is not None:
+            files.append(source)
+    return tuple(files)
+
+
 def coverage() -> tuple:
-    """全部覆盖行。
+    """只展示有唯一可定位来源的公司和年度，与实际取数遵守同一个判据。"""
+    files = sources(source_paths())
+    occurrences = Counter(key for src in files for key in src.row_keys)
+    return tuple(
+        Row("real" if src.is_real else "synthetic", src.fixture_id, code, year, src.short_name or "")
+        for src in files for code, year in src.row_keys
+        if occurrences[code, year] == 1 and (code, year) not in src.conflicts
+    )
 
-    ⚠️ **可丢弃缓存**（`D-021` 豁免三明确允许的那一类）：
-    内容完全由磁盘上的公开数据推导，`coverage.cache_clear()` 之后重算得到同一份，
-    清掉不丢任何东西。它不是记录系统。
-    """
-    rows: list = []
-    for nature, directory in SOURCE_DIRS:
-        rows.extend(_scan(nature, directory))
-    return tuple(rows)
+
+# 文件集合与核查入口每次同时发现。实际文件只在首次加载时解码，显式清理时也清除它。
+coverage.cache_clear = read_source.cache_clear
 
 
 def covered(stock_code, fiscal_year) -> bool:
@@ -152,7 +141,7 @@ def summary() -> dict:
             "真实年报抽取结果 " + str(len(real)) + " 行；"
             "合成夹具 " + str(len(synthetic)) + " 行（虚构公司与数值，不是任何真实公司的年报）。"
             + (
-                "当前没有任何真实公司的数据 —— 抽取结果尚未落盘，见 N-61。"
+                "当前没有任何真实公司的数据可供核查。"
                 if not real else ""
             )
         ),

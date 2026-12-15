@@ -31,8 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
+from ._yaml import load_yaml
 from .definition import iter_definition_paths, load_definition
 
 __all__ = [
@@ -79,22 +78,40 @@ class BasisChoiceTable:
 
 
 def load_basis_choices(path: Path | str) -> BasisChoiceTable:
-    """读一张表。文件不存在 ⇒ 空表（全部按 `false`），见 `BasisChoiceTable` 抬头。"""
+    """缺文件时返回空表。已有表的格式错误必须报出，不能改变口径判断。"""
     path = Path(path)
     if not path.is_file():
         return BasisChoiceTable(entries={}, path=None)
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    block = raw.get("definitions") or {}
+    try:
+        raw = load_yaml(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path}：口径选择表 YAML 解析失败：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}：口径选择表顶层必须是映射")
+    if "version" in raw and (type(raw["version"]) is not int or raw["version"] < 1):
+        raise ValueError(f"{path}：version 必须是正整数")
+    block = raw.get("definitions")
+    if not isinstance(block, dict):
+        raise ValueError(f"{path}：definitions 必须是映射")
+
     entries: dict[str, BasisChoice] = {}
-    if isinstance(block, dict):
-        for metric_id, body in block.items():
-            body = body if isinstance(body, dict) else {}
-            entries[str(metric_id)] = BasisChoice(
-                metric_id=str(metric_id),
-                basis_is_a_choice=bool(body.get("basis_is_a_choice")),
-                quote=body.get("quote"),
-                why=body.get("why"),
-            )
+    for metric_id, body in block.items():
+        if not isinstance(metric_id, str) or not metric_id.strip():
+            raise ValueError(f"{path}：definitions 中的 metric_id 必须是非空文本")
+        if not isinstance(body, dict):
+            raise ValueError(f"{path}：{metric_id} 的口径选择条目必须是映射")
+        choice = body.get("basis_is_a_choice")
+        if not isinstance(choice, bool):
+            raise ValueError(f"{path}：{metric_id} 的 basis_is_a_choice 必须是布尔值")
+        for key in ("quote", "why"):
+            if key in body and (not isinstance(body[key], str) or not body[key].strip()):
+                raise ValueError(f"{path}：{metric_id} 的 {key} 必须是非空文本")
+        entries[metric_id] = BasisChoice(
+            metric_id=metric_id,
+            basis_is_a_choice=choice,
+            quote=body.get("quote"),
+            why=body.get("why"),
+        )
     return BasisChoiceTable(entries=entries, path=path)
 
 

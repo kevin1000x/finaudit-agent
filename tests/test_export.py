@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from dataclasses import dataclass
 from decimal import Decimal
@@ -21,6 +22,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from extractor import export as ex  # noqa: E402
+from extractor.record import (  # noqa: E402
+    BasisConfirmation, CellState, ExtractionStatus, RetrievalOutcome, SourceFreshness, make_batch_id,
+)
 
 
 @dataclass
@@ -29,22 +33,29 @@ class _Rec:
     value: object
     page: int = 7
     column_header: str = "2023年12月31日"
-    cell_state = None
+    cell_state = CellState.VALUE_PRESENT
+    basis_confirmation = BasisConfirmation.CONFIRMED
+    status = ExtractionStatus.SUCCESS
+    retrieval = RetrievalOutcome.GOT_VALUE
+    source_freshness = SourceFreshness.REUSED_CACHED
     mapping_version: int = 1
     source_url: str = ""  """空串：假批次不联网，`export_one` 会因此把 `source_url` 落成 null。"""
 
 
 class _Batch:
-    batch_id = "batch-test"
-
-    def __init__(self, records, unavailable=()):
+    def __init__(self, records, pdf, unavailable=()):
+        self.entity = "600519"
+        self.period = 2023
+        self.pdf_sha256 = hashlib.sha256(pdf.read_bytes()).hexdigest()
+        self.batch_id = make_batch_id(self.entity, self.period, self.pdf_sha256)
         self.records = records
         self.unavailable = list(unavailable)
+        for record in records:
+            record.pdf_sha256 = self.pdf_sha256
+            record.batch_id = self.batch_id
 
 
 def _write_verified(tmp_path, fields, pdf, extra_meta=None):
-    import hashlib
-
     meta = {
         "stock_code": "600519",
         "fiscal_year": 2023,
@@ -72,7 +83,7 @@ def pdf(tmp_path):
 def _run(monkeypatch, tmp_path, allow, extracted, pdf, extra_meta=None):
     _write_verified(tmp_path, allow, pdf, extra_meta)
     monkeypatch.setattr(
-        ex, "extract_batch", lambda *a, **k: _Batch([_Rec(f, v) for f, v in extracted.items()])
+        ex, "extract_batch", lambda *a, **k: _Batch([_Rec(f, v) for f, v in extracted.items()], pdf)
     )
     return ex.export_one("600519", 2023, pdf_path=pdf, verified_dir=tmp_path)
 
@@ -142,7 +153,7 @@ def test_清单里有却没抽到时_拒绝理由带上抽不到的原因(monkey
     monkeypatch.setattr(
         ex,
         "extract_batch",
-        lambda *a, **k: _Batch([_Rec("bs.total_assets", Decimal("100.5"))], [why]),
+        lambda *a, **k: _Batch([_Rec("bs.total_assets", Decimal("100.5"))], pdf, [why]),
     )
     with pytest.raises(ex.ExportRejected) as e:
         ex.export_one("600519", 2023, pdf_path=pdf, verified_dir=tmp_path)
@@ -232,7 +243,13 @@ def _pairs():
 @pytest.mark.parametrize("name", _pairs())
 def test_产物里的每个字段都在核对清单里且取值一致(name):
     got = yaml.safe_load((EXTRACTED / name).read_text(encoding="utf-8"))
-    allow = yaml.safe_load((VERIFIED / name).read_text(encoding="utf-8"))["fields"]
+    verified = ex.load_verified(VERIFIED / name)
+    allow = verified["fields"]
+    for key in ("stock_code", "fiscal_year", "source_pdf_sha256", "short_name",
+                "full_name", "verification_sections", "signed_off"):
+        assert got["meta"][key] == verified["meta"][key]
+    assert set(got["provenance"]) == set(allow)
+    assert len(got["rows"]) == 1
     row = got["rows"][0]
     fields = {k: v for k, v in row.items() if k not in ("stock_code", "fiscal_year")}
     assert set(fields) == set(allow), "产物的字段集必须**等于**核对清单，不多不少"
@@ -263,3 +280,272 @@ def test_自称真实数据必须给得出PDF指纹(name):
     assert meta["kind"] == "real"
     assert len(str(meta["source_pdf_sha256"])) == 64
     assert meta["verification_sections"], "得说得出是哪一节核对的"
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("source_pdf_sha256", ""), ("source_pdf_sha256", None), ("source_pdf_sha256", 123),
+    ("stock_code", "600309"), ("fiscal_year", 2022), ("fiscal_year", 2023.5),
+    ("short_name", ""), ("full_name", False), ("short_name", "  "),
+    ("signed_off", ""), ("signed_off", True), ("verification_sections", []),
+    ("verification_sections", [""]), ("verification_sections", "D.1"),
+])
+def test_invalid_verification_is_rejected_before_extraction(tmp_path, pdf, monkeypatch, key, value):
+    _write_verified(tmp_path, {"bs.total_assets": "1"}, pdf, {key: value})
+    monkeypatch.setattr(ex, "extract_batch", lambda *a, **kw: pytest.fail("清单未通过时不应抽取"))
+    with pytest.raises(ex.ExportRejected):
+        ex.export_one("600519", 2023, pdf, tmp_path)
+
+
+@pytest.mark.parametrize("allow", [{}, [], {"stock_code": "1"}, {"a: b": "1"},
+                                   {"bs.total_assets": None}, {"bs.total_assets": 1.1}])
+def test_invalid_approved_fields_cannot_be_loaded(tmp_path, pdf, allow):
+    path = _write_verified(tmp_path, allow, pdf)
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(path)
+
+
+def test_duplicate_approved_value_is_ambiguous(tmp_path, pdf):
+    path = _write_verified(tmp_path, {"bs.total_assets": "1"}, pdf)
+    raw = path.read_text(encoding="utf-8").replace("fields:", "fields:\n  bs.total_assets: '2'")
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ex.ExportRejected):
+        ex.verified_pairs(tmp_path)
+
+
+@pytest.mark.parametrize("mismatch", [
+    "entity", "period", "pdf_sha256", "batch_id", "record.pdf_sha256", "record.batch_id", "duplicate",
+])
+def test_batch_and_record_must_match_the_approved_pdf(monkeypatch, tmp_path, pdf, mismatch):
+    key = "bs.total_assets"
+    _write_verified(tmp_path, {key: "2"}, pdf)
+    record = _Rec(key, Decimal(2))
+    batch = _Batch([record], pdf)
+    if mismatch == "duplicate":
+        batch = _Batch([_Rec(key, Decimal(3)), record], pdf)
+    else:
+        target = record if mismatch.startswith("record.") else batch
+        setattr(target, mismatch.split(".")[-1], "0" * 64)
+    monkeypatch.setattr(ex, "extract_batch", lambda *a, **kw: batch)
+    with pytest.raises(ex.ExportRejected):
+        ex.export_one("600519", 2023, pdf, tmp_path)
+
+
+def test_approval_comparison_does_not_round_or_collapse_collections():
+    left, right = "12345678901234567890123456789.01", "12345678901234567890123456789.02"
+    assert ex._comparable(left) != ex._comparable(Decimal(right))
+    assert ex._comparable(left) == ex._comparable(Decimal(left + "0"))
+    assert ex._comparable(["x,y"]) != ex._comparable(["x", "y"])
+    assert ex._comparable(["b", "a"]) == ex._comparable(("a", "b"))
+
+
+@pytest.mark.parametrize("value", ["NaN", "sNaN", "Infinity", "-Infinity"])
+def test_neither_side_can_claim_a_nonfinite_amount(monkeypatch, tmp_path, pdf, value):
+    with pytest.raises(ex.ExportRejected):
+        _run(monkeypatch, tmp_path, {"bs.total_assets": value},
+             {"bs.total_assets": Decimal(value)}, pdf)
+
+
+@pytest.mark.parametrize("partial", [["--stock", "600519"], ["--year", "2023"]])
+def test_incomplete_selector_never_turns_into_an_export_of_every_report(monkeypatch, tmp_path, partial):
+    from extractor.__main__ import main
+
+    monkeypatch.setattr(ex, "verified_pairs", lambda: pytest.fail("不能改成导出全部公司"))
+    assert main(["export", "--out", str(tmp_path), *partial]) == 2
+
+
+@pytest.mark.parametrize(("attr", "wrong"), [
+    ("basis_confirmation", BasisConfirmation.UNCONFIRMED), ("status", ExtractionStatus.PARTIAL),
+    ("source_freshness", SourceFreshness.UNKNOWN), ("retrieval", RetrievalOutcome.ATTEMPTED_UNKNOWN),
+    ("cell_state", CellState.ROW_ABSENT), ("cell_state", CellState.EMPTY_CELL),
+])
+def test_published_amount_needs_a_complete_confirmed_record(monkeypatch, tmp_path, pdf, attr, wrong):
+    key = "bs.total_assets"
+    _write_verified(tmp_path, {key: "2"}, pdf)
+    record = _Rec(key, Decimal(2))
+    setattr(record, attr, wrong)
+    monkeypatch.setattr(ex, "extract_batch", lambda *a, **kw: _Batch([record], pdf))
+    with pytest.raises(ex.ExportRejected):
+        ex.export_one("600519", 2023, pdf, tmp_path)
+
+
+def test_yaml_escapes_line_breaks_and_controls_in_approved_text():
+    value = "签署记录\n跨行\t含引号\""
+    assert yaml.safe_load(ex._yaml_scalar(value)) == value
+
+
+@pytest.mark.parametrize("bad", ["2__0", "20_0", "2,000", " 2 ", "NaN", "Infinity"])
+def test_ambiguous_numeric_text_in_a_verification_file_is_not_accepted(tmp_path, pdf, bad):
+    path = _write_verified(tmp_path, {"bs.inventory": bad}, pdf)
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(path)
+
+
+@pytest.mark.parametrize("amount", ["2__0", "20_0", "010", "1:02", "12345", "yes", "0x30",
+                                     "1.25", "'2e9999999'", "'2e9999999999999999999999'"])
+def test_approval_reads_amounts_from_exact_decimal_text_only(tmp_path, pdf, amount):
+    path = _write_verified(tmp_path, {}, pdf)
+    raw = path.read_text(encoding="utf-8").replace("fields: {}", f"fields:\n  bs.inventory: {amount}")
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(path)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("notes.restatement_flag", "1"), ("notes.consolidation_scope_change", "false"),
+    ("notes.business_combination_type", True), ("notes.business_combination_type", ["OTHER"]),
+    ("notes.business_combination_type", ["REVERSE_ACQUISITION", "REVERSE_ACQUISITION"]),
+    ("bs.total_assets", []), ("is.operating_cost", False),
+])
+def test_approval_type_matches_the_field(tmp_path, pdf, key, value):
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(_write_verified(tmp_path, {key: value}, pdf))
+
+
+def test_rendered_text_preserves_yaml_line_separators():
+    value = "a\x85b\x80\u2028内容\u2029c"
+    assert yaml.safe_load(ex._yaml_scalar(value)) == value
+
+
+def test_group_verification_finishes_before_writing_any_report(monkeypatch, tmp_path):
+    from extractor.__main__ import main
+
+    monkeypatch.setattr(ex, "verified_pairs", lambda: [("600519", 2023), ("600309", 2019)])
+
+    def export(code, *_args, **_kwargs):
+        if code == "600309":
+            raise ex.ExportRejected("模拟第二家公司不匹配")
+        return {}
+
+    monkeypatch.setattr(ex, "export_one", export)
+    monkeypatch.setattr(ex, "write_export", lambda *a, **kw: pytest.fail("尚有未核对的清单"))
+    assert main(["export", "--out", str(tmp_path)]) == 2
+
+
+def test_render_failure_does_not_truncate_the_last_good_export(tmp_path, monkeypatch):
+    path = tmp_path / "600519_2023.yaml"
+    path.write_bytes(b"previous\n")
+    data = {"meta": {"stock_code": "600519", "fiscal_year": 2023}}
+
+    def fail(_payload):
+        raise ex.ExportRejected("渲染失败")
+
+    monkeypatch.setattr(ex, "render_yaml", fail)
+    with pytest.raises(ex.ExportRejected):
+        ex.write_export(data, tmp_path)
+    assert path.read_bytes() == b"previous\n"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("url, keep", [
+    ("https://static.cninfo.com.cn/finalpage/2024-04-03/1212345678.PDF", True),
+    ("https://static.cninfo.com.cn/finalpage/2024-04-03/1212345678.pdf", True),
+    ("https://static.cninfo.com.cn/finalpage/2024-04-03/123.PDF?token=private", False),
+    ("https://static.cninfo.com.cn/finalpage/2024-04-03/１２３.PDF", False),
+    ("file:///home/user/original.pdf", False),
+    ("https://other.example/123.pdf", False),
+])
+def test_only_a_public_report_link_can_enter_the_export(monkeypatch, tmp_path, pdf, url, keep):
+    key = "bs.total_assets"
+    _write_verified(tmp_path, {key: "2"}, pdf)
+    batch = _Batch([_Rec(key, Decimal(2), source_url=url)], pdf)
+    monkeypatch.setattr(ex, "extract_batch", lambda *a, **kw: batch)
+    result = ex.export_one("600519", 2023, pdf, tmp_path)
+    assert result["source_url"] == (url if keep else None)
+
+
+def test_cli_reports_failed_publication_and_preserves_previous_file(monkeypatch, tmp_path, capsys):
+    from extractor.__main__ import main
+
+    path = tmp_path / "600519_2023.yaml"
+    path.write_bytes(b"previous\n")
+    data = {"meta": {"stock_code": "600519", "fiscal_year": 2023}}
+    monkeypatch.setattr(ex, "export_one", lambda *a, **kw: data)
+    monkeypatch.setattr(ex, "render_yaml", lambda payload: "new\n")
+
+    def fail(tmp, target):
+        assert tmp.read_bytes() == b"new\n" and target == path
+        raise OSError("模拟写入错误")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    assert main(["export", "--stock", "600519", "--year", "2023", "--out", str(tmp_path), "--json"]) == 2
+    captured = capsys.readouterr()
+    assert "模拟写入错误" in captured.err and "600519/2023" in captured.err and not captured.out
+    assert path.read_bytes() == b"previous\n"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_cli_cannot_use_one_pdf_for_several_companies(monkeypatch, tmp_path, pdf):
+    from extractor.__main__ import main
+
+    monkeypatch.setattr(ex, "verified_pairs", lambda: [("600519", 2023), ("600309", 2019)])
+    monkeypatch.setattr(ex, "export_one", lambda *a, **kw: pytest.fail("尚未指定公司"))
+    assert main(["export", "--pdf", str(pdf), "--out", str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize("missing", ["signature", "section", "both", "blank", "primary"])
+def test_wanhua_notes_have_a_separate_approval(tmp_path, missing):
+    path = tmp_path / "600309_2019.yaml"
+    doc = ex.load_verified(VERIFIED / path.name)
+    meta = doc["meta"]
+    if missing in ("signature", "both"):
+        del meta["signed_off_d19"]
+    if missing in ("section", "both"):
+        meta["verification_sections"].remove("D.19")
+    if missing == "blank":
+        meta["signed_off_d19"] = "  "
+    if missing == "primary":
+        meta["verification_sections"].remove("D.18")
+    path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(path)
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_output_directory_cannot_replace_the_admission_manifests(tmp_path, monkeypatch, alias):
+    from extractor.__main__ import main
+
+    directory = tmp_path / "verified"
+    directory.mkdir()
+    path = directory / "600519_2023.yaml"
+    path.write_bytes(b"signed record\n")
+    monkeypatch.setattr(ex, "VERIFIED_DIR", directory)
+    target = directory
+    if alias:
+        target = tmp_path / "alias"
+        try:
+            target.symlink_to(directory, target_is_directory=True)
+        except (NotImplementedError, OSError):  # Windows 未开开发者模式时没有建链接的权限
+            pytest.skip("当前系统不支持创建符号链接")
+    data = {"meta": {"stock_code": "600519", "fiscal_year": 2023}}
+    monkeypatch.setattr(ex, "render_yaml", lambda payload: "replacement\n")
+    with pytest.raises(ex.ExportRejected):
+        ex.write_export(data, target)
+    monkeypatch.setattr(ex, "export_one", lambda *a, **kw: pytest.fail("不能向核对清单目录导出"))
+    assert main(["export", "--stock", "600519", "--year", "2023", "--out", str(target)]) == 2
+    assert path.read_bytes() == b"signed record\n"
+
+
+def test_cli_reports_mapping_failure_without_publishing(tmp_path, monkeypatch, pdf, capsys):
+    from extractor.__main__ import main
+    from extractor.pipeline import MappingZeroHit
+
+    def fail(*_args, **_kwargs):
+        raise MappingZeroHit("模拟列映射失效")
+
+    _write_verified(tmp_path, {"bs.total_assets": "2"}, pdf)
+    monkeypatch.setattr(ex, "VERIFIED_DIR", tmp_path)
+    monkeypatch.setattr(ex, "extract_batch", fail)
+    target = tmp_path / "out"
+    assert main(["export", "--out", str(target), "--json"]) == 2
+    captured = capsys.readouterr()
+    assert "模拟列映射失效" in captured.err and not captured.out
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("value", ["\ufffe", "\uffff", "\udfff"])
+def test_nonportable_yaml_characters_cannot_enter_approved_text(tmp_path, pdf, value):
+    path = _write_verified(tmp_path, {"bs.total_assets": "1"}, pdf)
+    raw = path.read_text(encoding="utf-8").replace("short_name: 测试公司", f'short_name: "\\u{ord(value):04x}"')
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ex.ExportRejected):
+        ex.load_verified(path)

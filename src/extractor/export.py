@@ -39,12 +39,20 @@ Phase 1.5 建成的抽取器一直是在测试与人工核对里**现跑**的，
 from __future__ import annotations
 
 import hashlib
-from decimal import Decimal
+import json
+import re
+from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from semantic_layer._yaml import load_yaml
 from semantic_layer.resolve import Refusal
 
+from .notes import COMBINATION_ITEMS
 from .pipeline import DEFAULT_EXTRACTION_PLAN, extract_batch
+from .record import (
+    BasisConfirmation, CellState, ExtractionStatus, RetrievalOutcome, SourceFreshness, make_batch_id,
+)
 
 __all__ = [
     "ExportRejected",
@@ -54,6 +62,8 @@ __all__ = [
     "load_verified",
     "render_yaml",
     "verified_pairs",
+    "write_export",
+    "export_directory",
 ]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -72,20 +82,79 @@ def verified_pairs(verified_dir: Path | None = None) -> list:
         return []
     out = []
     for path in sorted(directory.glob("*.yaml")):
-        meta = (load_verified(path).get("meta") or {})
-        code, year = meta.get("stock_code"), meta.get("fiscal_year")
-        if code is not None and year is not None:
-            out.append((str(code), int(year)))
+        meta = load_verified(path)["meta"]
+        out.append((meta["stock_code"], meta["fiscal_year"]))
     return out
 
 
+def _identity(stock_code, year) -> str:
+    if (not isinstance(stock_code, str) or not re.fullmatch("[0-9]{6}", stock_code)
+            or type(year) is not int or not 1000 <= year <= 9999):
+        raise ExportRejected("股票代码须为六位文本，年度须为四位整数")
+    return f"{stock_code}_{year}.yaml"
+
+
+def _approved_text(value) -> bool:
+    # PyYAML 可从转义序列构造出不能按 UTF-8 原样写回并读出的码点。
+    return (isinstance(value, str) and bool(value.strip())
+            and not re.search(r"[\ud800-\udfff\ufffe\uffff]", value))
+
+
 def load_verified(path: Path) -> dict:
-    import yaml
+    """验证清单结构和文件身份。签署内容本身仍需人工核验。"""
+    path = Path(path)
+    try:
+        data = load_yaml(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ExportRejected(f"无法读取核对清单 {path.name}：{exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("meta"), dict):
+        raise ExportRejected(f"{path.name} 缺少有效的 meta")
+    meta = data["meta"]
+    if path.name != _identity(meta.get("stock_code"), meta.get("fiscal_year")):
+        raise ExportRejected(f"{path.name} 与清单中的公司或年度不一致")
+    for key in ("short_name", "full_name"):
+        if key in meta and not _approved_text(meta[key]):
+            raise ExportRejected(f"{path.name} 的 {key} 须为非空公司名称")
+    digest = meta.get("source_pdf_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ExportRejected(f"{path.name} 缺少有效的 source_pdf_sha256")
+    signed, sections = meta.get("signed_off"), meta.get("verification_sections")
+    if (not _approved_text(signed)
+            or not isinstance(sections, list) or not sections
+            or not all(_approved_text(v) for v in sections)):
+        raise ExportRejected(f"{path.name} 缺少签署记录或核对章节")
+    approved = data.get("fields")
+    if not isinstance(approved, dict) or not approved:
+        raise ExportRejected(f"{path.name} 没有已核对字段")
+    # 万华的首签明确只覆盖三张主表。三个附注字段的准入依据在 §D.19。
+    if (meta["stock_code"], meta["fiscal_year"]) == ("600309", 2019):
+        if "D.18" not in sections:
+            raise ExportRejected(f"{path.name} 缺少主表核对章节 D.18")
+        if any(str(k).startswith("notes.") for k in approved) and (
+            "D.19" not in sections or not _approved_text(meta.get("signed_off_d19"))
+        ):
+            raise ExportRejected(f"{path.name} 的附注缺少 D.19 补核记录")
+    for key, value in approved.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z_]\w*\.[a-z_]\w*", key, re.ASCII):
+            raise ExportRejected(f"{path.name} 中字段名无效：{key!r}")
+        try:
+            if key in ("notes.restatement_flag", "notes.consolidation_scope_change"):
+                if type(value) is not bool:
+                    raise ExportRejected("标记值须为布尔值")
+            elif key == "notes.business_combination_type":
+                choices = {item.name for item in COMBINATION_ITEMS}
+                if (not isinstance(value, list) or not all(isinstance(v, str) and v in choices for v in value)
+                        or len(value) != len(set(value))):
+                    raise ExportRejected("企业合并类型须为无重复的已登记类型列表")
+            elif not isinstance(value, str) or _comparable(value)[0] != "num":
+                # 未加引号的 010、1:02、20_0 都会在 YAML 解码时变成另一种整数。
+                raise ExportRejected("已核金额请用引号保留十进制原文")
+        except ExportRejected as exc:
+            raise ExportRejected(f"{path.name} 的 {key}：{exc}") from exc
+    return data
 
-    return yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
 
-
-def _comparable(value) -> str | None:
+def _comparable(value) -> tuple:
     """把「清单里写的」与「抽取器给的」化到同一种可比形式。
 
     ⚠️ **数值一律走 `Decimal` 比大小，不比字符串**：`"48697611501.20"` 与
@@ -93,16 +162,26 @@ def _comparable(value) -> str | None:
     （`COMPUTED-VALUES.md` §5.1 的 AKShare 列就有省略末位零的）。
     布尔与集合按字面比 —— 它们本来就没有格式歧义。
     """
-    if value is None:
-        return None
     if isinstance(value, bool):
-        return "bool:" + ("true" if value else "false")
+        return "bool", value
     if isinstance(value, (list, tuple)):
-        return "set:" + ",".join(sorted(str(v) for v in value))
+        if not all(isinstance(v, str) and v.strip() for v in value):
+            raise ExportRejected("集合项必须为非空文本")
+        return "set", tuple(sorted(value))
+    # YAML 浮点数在解码时就可能丢失末位，无法回推签署的原文。
+    if not isinstance(value, (str, int, Decimal)) or not re.fullmatch(
+        r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", str(value)
+    ):
+        raise ExportRejected("须为十进制数值（小数用引号包住）、布尔值或集合")
+    # 直接比较 Decimal。normalize() 会按当前精度舍入两个不同的大数。
     try:
-        return "num:" + str(Decimal(str(value)).normalize())
-    except Exception:
-        return "text:" + str(value)
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ExportRejected("十进制数值无效") from exc
+    ctx = getcontext()
+    if not number.is_finite() or not ctx.Emin <= number.adjusted() <= ctx.Emax:
+        raise ExportRejected("十进制数值超出范围")
+    return "num", number
 
 
 def _yaml_scalar(value) -> str:
@@ -117,7 +196,11 @@ def _yaml_scalar(value) -> str:
         return "true" if value else "false"
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_yaml_scalar(str(v)) for v in value) + "]"
-    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    # JSON 默认保留部分 YAML 会拒绝或折叠成空格的分隔符。
+    return re.sub(
+        r"[\x7f-\x9f\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}",
+        json.dumps(str(value), ensure_ascii=False),
+    )
 
 
 def export_one(
@@ -132,22 +215,22 @@ def export_one(
     落盘与渲染分开，是为了让测试能在不写文件的情况下检查过滤逻辑。
     """
     directory = VERIFIED_DIR if verified_dir is None else Path(verified_dir)
-    vpath = directory / (str(stock_code) + "_" + str(year) + ".yaml")
+    vpath = directory / _identity(stock_code, year)
     if not vpath.is_file():
         raise ExportRejected(
             "没有 " + str(stock_code) + "/" + str(year) + " 的人工核对清单（" + str(vpath) + "）。"
             "**先核对，再导出** —— 没核对过的公司不许进产品，见 N-61。"
         )
     verified = load_verified(vpath)
-    meta = verified.get("meta") or {}
-    allow = verified.get("fields") or {}
+    meta = verified["meta"]
+    allow = verified["fields"]
 
     pdf = Path(pdf_path) if pdf_path is not None else REPO_ROOT / str(meta.get("source_pdf") or "")
     if not pdf.is_file():
         raise ExportRejected("找不到年报 PDF：" + str(pdf) + "（PDF 不进版本控制，得自己先取回来）")
     digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
-    expected_digest = meta.get("source_pdf_sha256")
-    if expected_digest and digest != expected_digest:
+    expected_digest = meta["source_pdf_sha256"]
+    if digest != expected_digest:
         raise ExportRejected(
             "PDF 不是核对时的那一份：清单记 " + str(expected_digest)[:12]
             + "…，手上这份是 " + digest[:12] + "…。**核对结论只对那一份 PDF 成立。**"
@@ -162,7 +245,17 @@ def export_one(
     if isinstance(batch, Refusal):
         raise ExportRejected("抽取拒答 [" + batch.code.name + "]：" + str(batch.detail))
 
-    got = {r.field_id: r for r in batch.records}
+    identity = make_batch_id(stock_code, year, digest)
+    if (batch.entity, batch.period, batch.pdf_sha256, batch.batch_id) != (stock_code, year, digest, identity):
+        raise ExportRejected("抽取批次与核对清单中的公司、年度或 PDF 不一致")
+    got = {}
+    for record in batch.records:
+        key = record.field_id
+        if key in got:
+            raise ExportRejected(f"同一批次中 {key} 有多条记录，无法确认取数出处")
+        if record.batch_id != identity or record.pdf_sha256 != digest:
+            raise ExportRejected(f"{key} 的批次标识或 PDF 与清单不一致")
+        got[key] = record
     missing = sorted(set(allow) - set(got))
     if missing:
         # 抽取器记了「为什么没抽到」就一并说出来（`D-049`）。准入规则本身不变：照旧整份拒绝。
@@ -175,7 +268,15 @@ def export_one(
 
     mismatched = []
     for field_id, expected in sorted(allow.items()):
-        actual = got[field_id].value
+        record = got[field_id]
+        actual = record.value
+        if (record.status is not ExtractionStatus.SUCCESS
+                or record.basis_confirmation is not BasisConfirmation.CONFIRMED
+                or record.retrieval is not RetrievalOutcome.GOT_VALUE
+                or record.source_freshness not in (SourceFreshness.REUSED_CACHED, SourceFreshness.FETCHED_THIS_RUN)
+                or record.cell_state not in (CellState.VALUE_PRESENT, CellState.EMPTY_CELL)
+                or (record.cell_state is CellState.EMPTY_CELL and _comparable(actual) != ("num", 0))):
+            raise ExportRejected(f"{field_id} 缺少完整且已确认的取数记录")
         if _comparable(expected) != _comparable(actual):
             mismatched.append(field_id + "：清单 " + repr(expected) + " ≠ 抽取器 " + repr(actual))
     if mismatched:
@@ -189,7 +290,10 @@ def export_one(
     # （而这个仓库按 `D-005` 到 Phase 4 才决定要不要公开）。
     # 出处以 **PDF 的 SHA-256** 为准，它比一个本机路径可核验得多。
     url = next((r.source_url for r in batch.records if r.source_url), None)
-    if url and not str(url).startswith("http"):
+    if url and not re.fullmatch(
+        r"https://static\.cninfo\.com\.cn/finalpage/\d{4}-\d{2}-\d{2}/\d+\.[Pp][Dd][Ff]",
+        url, flags=re.ASCII,
+    ):
         url = None
 
     dropped = sorted(set(got) - set(allow))
@@ -270,12 +374,26 @@ def render_yaml(payload: dict) -> str:
     return chr(10).join(L) + chr(10)
 
 
+def export_directory(out_dir: Path | None = None) -> Path:
+    directory = EXTRACTED_DIR if out_dir is None else Path(out_dir)
+    # 准入清单与产物同名，误用 --out 会覆盖签署记录。目录别名也要拦截。
+    if directory.resolve() == VERIFIED_DIR.resolve():
+        raise ExportRejected("导出目录与核对清单目录相同，请另选目录。")
+    return directory
+
+
 def write_export(payload: dict, out_dir: Path | None = None) -> Path:
     """落盘。**强制 LF** —— `.gitattributes` 靠它保住跨平台稳定的哈希（`D-012`）。"""
-    directory = EXTRACTED_DIR if out_dir is None else Path(out_dir)
+    directory = export_directory(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
     meta = payload["meta"]
-    path = directory / (str(meta["stock_code"]) + "_" + str(meta["fiscal_year"]) + ".yaml")
-    with open(path, "w", encoding="utf-8", newline=chr(10)) as fh:
-        fh.write(render_yaml(payload))
+    path = directory / _identity(meta["stock_code"], meta["fiscal_year"])
+    content = render_yaml(payload).encode("utf-8")
+    # 只发布写完并已关闭的文件。临时文件不能以 .yaml 结尾，以免被覆盖清单读到。
+    with TemporaryDirectory(dir=directory) as staging:
+        tmp = Path(staging) / "export"
+        tmp.write_bytes(content)
+        if path.exists():
+            tmp.chmod(path.stat().st_mode & 0o777)
+        tmp.replace(path)
     return path

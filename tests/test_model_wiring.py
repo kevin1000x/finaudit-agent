@@ -139,7 +139,7 @@ def test_错误信息里不出现密钥也不出现响应体(monkeypatch):
             req.full_url, 401, "Unauthorized", {}, io.BytesIO(响应体.encode("utf-8"))
         )
 
-    monkeypatch.setattr(model.urllib.request, "urlopen", 假urlopen)
+    monkeypatch.setattr(model, "_open", 假urlopen)
     p = model.Provider(base_url="https://example.invalid", name="m", api_key=密钥)
     with pytest.raises(model.ModelUnavailable) as e:
         model._post(p, "system", "user")

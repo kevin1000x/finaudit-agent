@@ -35,15 +35,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
-from decimal import Decimal
+import math
+import re
+from copy import copy, deepcopy
+from dataclasses import dataclass, field, replace
+from decimal import Decimal, DecimalException, Underflow, getcontext, localcontext
 from pathlib import Path
 from typing import Any
 
 from extractor.formula import evaluate_formula, field_refs, parse_formula
+from extractor.notes import RESTATEMENT_HEADERS
 from extractor.pipeline import PLACEHOLDER_TEXTS
 from extractor.record import CellState, RetrievalOutcome
 from semantic_layer import dsl
+from semantic_layer._yaml import load_yaml
 from semantic_layer.definition import MetricDefinition
 from semantic_layer.explain import (
     appendix_blocks,
@@ -63,7 +68,9 @@ from semantic_layer.resolve import (
 )
 
 from .gate import GateRequest, execute, pre_execute
-from .intent import Intent, parse_intent
+from .intent import Intent, _mentions, parse_intent
+from .qualifiers import source_name_conflict
+from .periods import CLOSING_DATE, YEAR_SPAN, column_is_partial
 
 __all__ = [
     "REQUIRED_ANSWER_EVIDENCE",
@@ -123,8 +130,7 @@ def _as_number(value):
     第一次拿真实数据问「600519 2023 年的资产负债率」当场
     `TypeError: '<=' not supported between instances of 'str' and 'int'`。
 
-    ⚠️ **只对 `kind: real` 生效。** 合成夹具的值本来就是数，一个字节都不动 ——
-    frozen-01 的基线哈希不能因为这个改动而变（`D-012`）。
+    解析带引号的数字与认定真实出处分开。合成夹具已有的数字原样保留（`D-012`）。
     """
     if not isinstance(value, str):
         return value
@@ -151,32 +157,113 @@ def _plain_full_name(value):
     return text or None
 
 
+def _valid_number(value) -> bool:
+    """保留来源类型。布尔值不能冒充金额，超出十进制上下文的指数不能参与求值。"""
+    if isinstance(value, Decimal):
+        ctx = getcontext()
+        return value.is_finite() and ctx.Emin <= value.adjusted() <= ctx.Emax
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def _row_key(row):
+    """拒绝布尔值、浮点数等可被 int() 强转到别的年度的键。"""
+    if not isinstance(row, dict):
+        return None
+    code, year = str(row.get("stock_code")), str(row.get("fiscal_year"))
+    if re.fullmatch("[0-9]{6}", code) and re.fullmatch("[0-9]{4}", year):
+        return code, int(year)
+    return None
+
+
+def _matches_location(field_name: str, where: dict, row: dict, year: int) -> bool:
+    """年报页码之外，校验列头中明确标出的年度与已声明的单元格状态。"""
+    page, column = where.get("page"), where.get("column_header")
+    if type(page) is not int or page <= 0:
+        return False
+    if "cell_state" in where:
+        state = where["cell_state"]
+        if state == CellState.EMPTY_CELL.name:
+            # 导出时空格按零列示。整行不存在、未核实和非零金额都不能使用这一状态。
+            value = _as_number(row.get(field_name))
+            if not _valid_number(value) or value != 0:
+                return False
+        elif state != CellState.VALUE_PRESENT.name or row.get(field_name) is None:
+            return False
+    # 与抽取器的 NOTE_CHECKBOX、COLUMN_HEADER_PRESENCE 分别对应。
+    # 附注中的金额仍需定位到列，只有实际勾选项没有列头。
+    if field_name in {"notes.consolidation_scope_change", "notes.business_combination_type"}:
+        return "column_header" in where and column is None
+    if not isinstance(column, str) or not column.strip():
+        return False
+    if field_name == "notes.restatement_flag":
+        return "".join(column.split()) in RESTATEMENT_HEADERS
+
+    # 同比增长率的上期比较金额来自当年报表列示的上年列。
+    prior = field_name.endswith("_prior_as_presented")
+    expected = year - 1 if prior else year
+    # 同时看原文和合并空格的列头。保留「2023 3Q」的数字边界，也能核对「20 22年度」。
+    header = "".join(column.split())
+    years = {
+        int(y) for text in (column, header)
+        for y in re.findall(r"(?<!\d)(\d{4})(?!\d)", text) if 1900 <= int(y) <= 2099
+    }
+    if years and years != {expected}:
+        return False
+    if any(word in header for word in (("本期", "本年") if prior else ("上期", "上年"))):
+        return False
+    if field_name.startswith("bs."):
+        if "期初" in header or "年初" in header:
+            return False
+        rest = CLOSING_DATE.sub("", header)
+    else:
+        rest = YEAR_SPAN.sub("", header)
+    # 列头独立于金额。完整年度或期末日期去除后，残余的数字日期（含 09.30）不应取用。
+    return (
+        not column_is_partial(rest)
+        and not re.search(r"\d[./．／－-]\d", rest)
+        and not re.search(r"\d\s+\d\s*[HhQqＨｈＱｑ]", column)
+    )
+
+
 class FixtureSource:
-    """一份合成夹具里的一行。接上 `evaluate_formula`，不改那个求值器。"""
+    """只读文件快照。选行不重读、重算哈希或重解 YAML。"""
 
-    def __init__(self, path, stock_code=None, fiscal_year=None, _raw=None):
-        import yaml
-
+    def __init__(self, path, stock_code=None, fiscal_year=None, *, allow_real=True):
         self.path = Path(path)
-        # `_raw` 只由 `at()` 传：换一行取数时**沿用已经读进来的那份字节**。
-        # 再读一次的代价不是性能，是**出处哈希会静默换成另一个值** ——
-        # 两次读之间文件若被改动，`batch_id` 指的就不是同一份夹具了。
-        raw_bytes = self.path.read_bytes() if _raw is None else _raw
-        self._raw = raw_bytes
-        self.sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        data = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
-        meta = data.get("meta") or {}
-        self.fixture_id = meta.get("fixture_id") or self.path.stem
-        # `kind: real` 是真实年报抽取结果（`extractor export` 的产物，见 `N-61`）。
-        # 🔴 **默认是合成**：认不出来就当合成处理。
-        # 两个方向的错不是一回事 —— 把真实数据说成合成，代价是保守；
-        # 把合成数据说成真实，是这个项目最不能犯的错（`D-010`）。
-        # 还要求 `source_pdf_sha256` 在场且是 64 位十六进制：光写一个 `kind: real`
-        # 不足以自称年报原文，得给得出那份 PDF 的指纹。
-        pdf_sha = str(meta.get("source_pdf_sha256") or "")
-        self.is_real = meta.get("kind") == "real" and len(pdf_sha) == 64
-        self.source_pdf_sha256 = pdf_sha if self.is_real else None
-        self.short_name = meta.get("short_name") if self.is_real else None
+        self._raw = self.path.read_bytes()
+        self.sha256 = hashlib.sha256(self._raw).hexdigest()
+        data = load_yaml(self._raw.decode("utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
+            raise ValueError("数据源和 meta 须为映射")
+        meta = data.get("meta", {})
+        self.fixture_id = str(meta.get("fixture_id") or self.path.stem)
+        # 先索引所有可定位的行。即使值相同，也不能为同一个主体和年度挑出处。
+        rows = data.get("rows", [])
+        if not isinstance(rows, list):
+            raise ValueError("数据源 rows 须为列表")
+        self._rows = {}
+        conflicts = set()
+        for row in rows:
+            key = _row_key(row)
+            if key is None:
+                continue
+            code, year = key
+            if (key in self._rows
+                    or str(meta.get("stock_code", code)) != code
+                    or str(meta.get("fiscal_year", year)) != str(year)):
+                conflicts.add(key)
+            self._rows[key] = row
+        self.conflicts = frozenset(conflicts)
+        self.row_keys = tuple(self._rows)
+
+        # 目录只能降低可信度。格式检查不替代导出时对照年报原件的哈希校验。
+        digest = meta.get("source_pdf_sha256")
+        self.is_real = (
+            allow_real and not conflicts and meta.get("kind") == "real"
+            and isinstance(digest, str) and re.fullmatch("[a-fA-F0-9]{64}", digest) is not None
+        )
+        self.source_pdf_sha256 = digest if self.is_real else None
+        self.short_name = str(meta.get("short_name") or "") if self.is_real else None
         # 简称 → 六位代码。**这是给解析用的，与 `coverage` 的显示决定刻意不同**：
         # `coverage.py` 不显示合成公司的简称（免得有人去搜一家不存在的公司），
         # 但用户自己打出「华鑫科技」时，认出来、并在页面上明确标成合成夹具，
@@ -195,9 +282,13 @@ class FixtureSource:
         #: 就重新变得不可证伪，`G4` 的全部作用就没了。
         #: **列出来，但标明哪几个是虚构的**：两个目的同时满足，
         #: 且与 `coverage` 的 `notice` 字段是同一条 `D-010` 纪律。
-        self.entity_natures: dict = {}
-        self.entity_names: dict = {}
-        for ent in data.get("entities") or []:
+        names = {}
+        ambiguous = set()
+        entities = data.get("entities", [])
+        entries = list(entities) if isinstance(entities, list) else []
+        if not self.conflicts:
+            entries.append(meta)
+        for ent in entries:
             # ⚠️ 不假设它是 mapping。数据文件写歪一行（`- 华鑫科技` 而不是
             #    `- {short_name: …}`），旧写法在 `ent.get` 上抛 `AttributeError`，
             #    而这个构造发生在**每次请求**的路径上 ⇒ 一路穿出去就是 5xx。
@@ -213,50 +304,47 @@ class FixtureSource:
             #    登记之后由 `_match_entities` 既有的「取更长的那个命中」自动压过简称，
             #    不需要新逻辑。
             for 名 in (ent.get("short_name"), _plain_full_name(ent.get("full_name"))):
-                if 名 and 码:
-                    self.entity_names[str(名)] = str(码)
-                    # 与 `coverage._scan` 同一条判据：`nature` 以文件自己的
-                    # `meta.kind` 为准（`self.is_real` 据此算好，含 PDF 指纹校验）。
-                    self.entity_natures[str(名)] = "real" if self.is_real else "synthetic"
-        if meta.get("stock_code"):
-            for 名 in (meta.get("short_name"), _plain_full_name(meta.get("full_name"))):
-                if 名:
-                    self.entity_names[str(名)] = str(meta["stock_code"])
-                    self.entity_natures[str(名)] = "real" if self.is_real else "synthetic"
+                if not 名 or not re.fullmatch("[0-9]{6}", str(码)):
+                    continue
+                if str(名) in names and names[str(名)] != str(码):
+                    ambiguous.add(str(名))
+                names[str(名)] = str(码)
+        self.ambiguous_names = frozenset(ambiguous)
+        self._names = {name: code for name, code in names.items() if name not in ambiguous}
 
+        # 单文件只有一行才能把页码映射到字段。布尔值不能当作页码 1。
+        self._provenance = {}
+        locations = data.get("provenance")
+        if self.is_real and len(rows) == len(self._rows) == 1 and isinstance(locations, dict):
+            _, year = self.row_keys[0]
+            for field_name, where in locations.items():
+                if not isinstance(field_name, str) or not isinstance(where, dict):
+                    continue
+                if _matches_location(field_name, where, rows[0], year):
+                    self._provenance[field_name] = {
+                        k: where[k] for k in ("page", "column_header", "cell_state") if k in where
+                    }
+        self._select(stock_code, fiscal_year)
+
+    def _select(self, stock_code, fiscal_year):
         self.stock_code = None if stock_code is None else str(stock_code)
         self.fiscal_year = None if fiscal_year is None else int(fiscal_year)
-        rows = [
-            r
-            for r in (data.get("rows") or [])
-            if self.stock_code is not None
-            and str(r.get("stock_code")) == self.stock_code
-            and int(r.get("fiscal_year", -1)) == self.fiscal_year
-        ]
-        self.row: dict = dict(rows[0]) if rows else {}
-        if self.is_real:
-            self.row = {k: _as_number(v) for k, v in self.row.items()}
-        self.found = bool(rows)
-        #: 字段 → `{page, column_header}`：这个数在年报第几页、哪一列（`D-003`）。
-        #: 🔴 只有真实年报有，且只认**单行**的文件：`provenance` 按字段登记、不分行，
-        #:    多于一行时分不清这一页属于哪一行 —— 宁可不印，不印一个张冠李戴的页码。
-        self.provenance: dict = {}
-        if self.is_real and self.found and len(data.get("rows") or []) == 1:
-            for path, where in (data.get("provenance") or {}).items():
-                if isinstance(where, dict) and isinstance(where.get("page"), int):
-                    self.provenance[str(path)] = {
-                        "page": where["page"],
-                        "column_header": str(where.get("column_header") or ""),
-                    }
+        key = self.stock_code, self.fiscal_year
+        self.conflict = key in self.conflicts
+        self.found = key in self._rows and not self.conflict
+        self.entity_names = dict(self._names)
+        self.entity_natures = dict.fromkeys(self._names, "real" if self.is_real else "synthetic")
+        self.provenance = deepcopy(self._provenance) if self.found else {}
+        self.row = deepcopy(self._rows[key]) if self.found else {}
+        for name, value in self.row.items():
+            if isinstance(name, str) and "." in name:
+                self.row[name] = _as_number(value)
 
     def at(self, stock_code, fiscal_year) -> "FixtureSource":
-        """同一份夹具，换一行。**沿用同一份字节**，不重新读盘。
-
-        2026-09-05 修：此前这里新建一个 `FixtureSource`，构造函数又读了一遍文件 ——
-        注释写的「文件只读一次」当时是假的，且两次读之间文件被改动的话，
-        证据链里那个出处哈希会**静默**换成另一个值。
-        """
-        return FixtureSource(self.path, stock_code, fiscal_year, _raw=self._raw)
+        """只共享私有快照。对外的行、名称表和页码均为独立副本。"""
+        selected = copy(self)
+        selected._select(stock_code, fiscal_year)
+        return selected
 
     @property
     def batch_id(self) -> str:
@@ -266,6 +354,8 @@ class FixtureSource:
         复核者拿这一行能做的事是「去巨潮下同一份年报，算 SHA-256，对得上」——
         那是这条证据链里唯一一处能脱离本仓库独立验证的锚点。
         """
+        if self.conflict:
+            return f"数据源冲突：{self.fixture_id}@{self.sha256[:12]}，{self.stock_code}/{self.fiscal_year}"
         if self.is_real:
             # 🔴 **这一行没取到时，绝不能报出这份文件的公司名与 PDF 指纹。**
             #
@@ -416,7 +506,7 @@ class Answer:
     gate: str = "not_reached"
     #: `D-038 G1` / `G2`：字段路径 → 这次真正读到的取值（字符串化，`None` 表示缺失）
     inputs: dict = field(default_factory=dict)
-    #: 字段路径 → `{page, column_header}`：`inputs` 里的数在年报第几页、哪一列。
+    #: 字段路径 → 年报页码、列头和原件已记录的单元格状态。
     #: 只有真实年报有；合成夹具没有 PDF，这里是空的（见 `FixtureSource.provenance`）。
     provenance: dict = field(default_factory=dict)
     #: `D-038 G3`：`{"metric_count", "names", "sha256"}`，只在「说没有这个指标」时带
@@ -424,6 +514,8 @@ class Answer:
     #: `G4`（2026-09-09，`D-038` 同一条原理的第四处）：
     #: `{"entity_count", "names", "sha256"}`，只在「说认不出这家公司」时带。
     entity_snapshot: Any = None
+    #: 已触发标记 → 条件字段 → 取值与出处。独立于公式输入，不能参与数值复算。
+    flag_inputs: dict = field(default_factory=dict)
 
     @property
     def refused(self) -> bool:
@@ -439,8 +531,12 @@ class Answer:
             "period": self.period,
             "value": None if self.value is None else str(self.value),
             "refused": self.refused,
-            "refusal": dict(self.refusal) if self.refusal else None,
+            "refusal": dict(self.refusal, detail=refusal_reason(self)) if self.refusal else None,
             "flags": list(self.flags),
+            "flag_inputs": {
+                name: {path: dict(item) for path, item in fields.items()}
+                for name, fields in self.flag_inputs.items()
+            },
             "deferred_flags": list(self.deferred_flags),
             "evidence": dict(self.evidence),
             "gate": self.gate,
@@ -534,12 +630,28 @@ def _condition_inputs(defn: MetricDefinition, refusal, row: dict) -> dict:
 
 
 def _walk_tree(node):
-    """遍历 dsl 树。与 `gate._walk` 同形，但这里只用来找 `FieldRef`，不做检查。"""
+    """遍历已解析的条件，定位字段引用和比较节点。"""
     yield node
     for attr in ("operand", "left", "right"):
         child = getattr(node, attr, None)
         if child is not None and not isinstance(child, (str, int, float, bool)):
             yield from _walk_tree(child)
+
+
+def _boolean_fields(defn: MetricDefinition, trees) -> set[str]:
+    """按登记枚举及条件中实际比较的布尔字面量判定，兼容未列举真假的标记字段。"""
+    paths = {
+        field.id for field in defn.source_fields
+        if field.enum_values and all(type(v) is bool for v in field.enum_values)
+    }
+    for tree in trees:
+        for node in _walk_tree(tree):
+            if not isinstance(node, dsl.Compare):
+                continue
+            for ref, lit in ((node.left, node.right), (node.right, node.left)):
+                if isinstance(ref, dsl.FieldRef) and isinstance(lit, dsl.Literal) and type(lit.value) is bool:
+                    paths.add(ref.path)
+    return paths
 
 
 def _shown(value) -> str:
@@ -682,9 +794,36 @@ def answer_question(
 
     # 意图解析成功之后才知道取哪一行。**夹具文件只读一次**（`source.at`），
     # 所以在此之前 `data_source` 已经能说清「是哪一份夹具」—— 不留空。
-    if source is not None and source.stock_code is None:
+    # 即使传来的是已选行的副本，也重新从快照定位，避免把其他公司或改过的数带进来。
+    if source is not None and (source.stock_code is None or isinstance(source, FixtureSource)):
+        names = getattr(source, "entity_names", {})
         source = source.at(intent.entity, intent.period)
         base["data_source"] = source.batch_id
+        # 合表只负责找代码。文件甲登记的名字不能借文件乙同码的行核查。
+        if isinstance(source, FixtureSource) and source.found and any(
+            source.entity_names.get(name) != intent.entity for _, name in _mentions(intent.question, names)
+        ):
+            base["data_source"] = f"名称与取数来源冲突：{source.fixture_id}@{source.sha256[:12]}"
+            return _refused(
+                intent, digest,
+                Refusal(RefusalCode.UNAVAILABLE, "公司名与所选数据源的主体标注冲突，无法核对。",
+                        metric_id=intent.metric_id, source="answer:数据源冲突"),
+                dict(base), "not_reached",
+            )
+        if isinstance(source, FixtureSource) and source.found and source.is_real:
+            unknown = source_name_conflict(
+                intent.question, intent.entity, source.entity_names, intent.matched_alias, registry,
+            )
+            if unknown:
+                return _refused(
+                    intent, digest,
+                    Refusal(
+                        RefusalCode.UNAVAILABLE,
+                        f"所选年报不能确认「{unknown}」与 {intent.entity} 是同一主体。请核对公司和代码。",
+                        metric_id=intent.metric_id, source="answer:主体标注",
+                    ),
+                    dict(base), "not_reached",
+                )
 
     # 🔴 **走 `registry.resolve()`，不是 `definitions.get()`。**
     # 只有 `resolve()` 会跑 `validate_definition`（9 条 Requirement）并在不合规时
@@ -698,6 +837,17 @@ def answer_question(
         return _refused(intent, digest, defn, dict(base), "not_reached")
     base["metric_definition_version"] = defn.version
 
+    if getattr(source, "conflict", False):
+        return _refused(
+            intent, digest,
+            Refusal(
+                RefusalCode.UNAVAILABLE,
+                f"{intent.entity} 的 {intent.period} 年数据有重复记录或与来源标注冲突，无法确认唯一出处。",
+                metric_id=defn.metric_id, source="answer:数据源冲突",
+            ),
+            dict(base), "not_reached",
+        )
+
     if source is None or not source.found:
         return _refused(
             intent, digest,
@@ -710,16 +860,24 @@ def answer_question(
             dict(base), "not_reached",
         )
 
+    # 只有已定位且来源唯一的真实行才对应这份年报。保留原有 data_source
+    # 与执行哈希的输入格式，另给核验者完整文件指纹，避免只能核对短前缀。
+    if isinstance(source, FixtureSource) and source.is_real:
+        base["source_pdf_sha256"] = source.source_pdf_sha256
+        base["extraction_sha256"] = source.sha256
+
     # ── 闸门：每一棵会被求值的树都过一遍 ──────────────────────────
     # 拒答条件走 `dsl` 树；**公式里的字段引用也包成 `dsl.FieldRef` 一并过闸** ——
     # 否则「授权命名空间」与「字段已声明」这两道就只管条件不管公式，那是个洞。
     trees = [dsl.parse_condition(c.expr).tree for c in defn.undefined_conditions if c.expr]
-    trees += [dsl.FieldRef(p) for p in _formula_field_refs(defn)]
+    formula_fields = _formula_field_refs(defn)
+    trees += [dsl.FieldRef(p) for p in formula_fields]
     # 🔴 **可比性标记的 trigger 也要过闸。** `active_flags()` 会 `dsl.evaluate`
     # 每一条 trigger —— 漏掉它们，闸门声称的「单调前置」在这条分支上不成立。
     # 2026-09-04 独立复核实测：同一个未声明字段，单独送闸门被拒，
     # 写进 flag trigger 就被读出来了，标记还会进人读渲染的「可比性标记」一节。
-    trees += [dsl.parse_condition(f.trigger).tree for f in defn.flags if f.trigger]
+    flag_trees = [(f.name, dsl.parse_condition(f.trigger).tree) for f in defn.flags if f.trigger]
+    trees += [tree for _, tree in flag_trees]
 
     # 🔴 **一个 `GateRequest`，装这一次会被求值的全部树。**
     #    2026-09-05 独立复核发现：此前这里逐棵送闸门，而下面送进 `execute()` 的是
@@ -736,6 +894,29 @@ def answer_question(
     if blocked is not None:
         return _refused(intent, digest, blocked, dict(base), "refused")
 
+    # 字符串 "true" 不等于布尔真值，数字 1 又会与 True 比较相等。
+    # 按登记的字段类型核验，避免错误地增删可比性标记。
+    for field_id in sorted(_boolean_fields(defn, trees)):
+        value = source.row.get(field_id)
+        if value is not None and type(value) is not bool:
+            return _refused(
+                intent, digest,
+                Refusal(RefusalCode.UNAVAILABLE, f"数据源字段 {field_id} 应为布尔值，无法确认标记。",
+                        metric_id=defn.metric_id, source="answer:字段值"),
+                dict(base), "passed",
+            )
+
+    # 在拒答条件拿字段与数值比较前，排除损坏的财务数字。缺失仍交给定义处理。
+    for path in formula_fields:
+        value = source.row.get(path)
+        if value is not None and not _valid_number(value):
+            return _refused(
+                intent, digest,
+                Refusal(RefusalCode.UNAVAILABLE, f"数据源字段 {path} 不是有效的财务数字。",
+                        metric_id=defn.metric_id, source="answer:字段值"),
+                dict(base), "passed",
+            )
+
     # ── 口径层：这份定义自己声明的拒答条件 ────────────────────────
     hit = evaluate_refusal(defn, source.row)
     if isinstance(hit, Refusal):
@@ -747,28 +928,73 @@ def answer_question(
             inputs=_condition_inputs(defn, hit, source.row),
         )
 
+    if getattr(source, "is_real", False) and any(
+        path not in source.provenance for path in formula_fields
+    ):
+        return _refused(
+            intent, digest,
+            Refusal(RefusalCode.UNAVAILABLE, "取数字段缺少有效的年报页码或列头，或列示期间、单元格状态与取值冲突，无法独立复核。",
+                    metric_id=defn.metric_id, source="answer:取数出处"),
+            dict(base), "passed",
+        )
+
     # ── 计算：唯一入口，无条件先过闸门 ────────────────────────────
     tree = parse_formula(str(defn.formula))
     # **同一个 `req`** —— `execute()` 会再无条件过一遍闸门，校的就是上面那一套树。
-    record = execute(req, run=lambda _req: evaluate_formula(tree, source))
+    try:
+        with localcontext() as ctx:
+            ctx.traps[Underflow] = True
+            record = execute(req, run=lambda _req: evaluate_formula(tree, source))
+    except DecimalException:
+        return _refused(
+            intent, digest,
+            Refusal(RefusalCode.UNEVALUABLE_CONDITION, "输入数值超出可计算范围，无法核对。",
+                    metric_id=defn.metric_id, source="answer:字段值"),
+            dict(base), "passed",
+        )
     value = record.result
     if isinstance(value, Refusal):
         return _refused(intent, digest, value, dict(base), "passed")
 
     flags = active_flags(defn, source.row)
     if isinstance(flags, Refusal):
-        return _refused(intent, digest, flags, dict(base), "passed")
+        missing = {}
+        # 抽取器保留原始 DSL 诊断。真实年报的读者需要知道尚未核验的是哪项披露。
+        if flags.missing_field and getattr(source, "is_real", False):
+            label = short_field_names(defn).get(flags.missing_field)
+            if label:
+                missing[flags.missing_field] = _shown(None)
+                flags = replace(
+                    flags, detail=f"本系统尚未核验「{label}」，无法判断可比性标记，因此不提供计算结果。"
+                )
+        return _refused(intent, digest, flags, dict(base), "passed", inputs=missing)
 
     # `D-038 G1`：公式真正读到的那几个数。
     # 🔴 **这份东西此前就在这里**，但只被喂进了下面那个哈希，从未渲染出来。
     #    H2 第一轮 5 道计算题**全部**判「无法判断」，理由逐字是：
     #    「执行哈希能标识一次执行，不能代替计算输入」。
     #    ⇒ 现在它是 `Answer` 的字段，`render_answer` 会把它印在正文里。
-    inputs = {p: _shown(source.row.get(p)) for p in sorted(_formula_field_refs(defn))}
+    inputs = {p: _shown(source.row.get(p)) for p in sorted(formula_fields)}
     # 这几个数在年报第几页、哪一列。**不进下面那个哈希** —— 出处不改变算出来的数，
     # 而执行哈希的定义（`D-038`）是「这一次拿什么算出了什么」。
     出处 = getattr(source, "provenance", None) or {}
     provenance = {p: dict(出处[p]) for p in inputs if p in 出处}
+    flag_inputs = {}
+    for name, trigger in flag_trees:
+        if name not in flags:
+            continue
+        paths = sorted({node.path for node in _walk_tree(trigger) if isinstance(node, dsl.FieldRef)})
+        for path in paths:
+            if getattr(source, "is_real", False) and path not in 出处:
+                return _refused(
+                    intent, digest,
+                    Refusal(RefusalCode.UNAVAILABLE, f"无法核实可比性标记所用字段 {path} 的年报出处。",
+                            metric_id=defn.metric_id, source="answer:标记出处"),
+                    dict(base), "passed",
+                )
+            flag_inputs.setdefault(name, {})[path] = {
+                "value": _shown(source.row.get(path)), **出处.get(path, {}),
+            }
 
     evidence = dict(base)
     evidence["execution_hash"] = _sha256_text(
@@ -778,7 +1004,7 @@ def answer_question(
                 "metric_version": defn.version,
                 "formula": " ".join(str(defn.formula).split()),
                 "data_source": source.batch_id,
-                "inputs": {p: str(source.row.get(p)) for p in sorted(_formula_field_refs(defn))},
+                "inputs": {p: str(source.row.get(p)) for p in sorted(formula_fields)},
                 "value": str(value),
             },
             ensure_ascii=False, sort_keys=True,
@@ -793,6 +1019,7 @@ def answer_question(
         period=intent.period,
         value=value,
         flags=sorted(flags),
+        flag_inputs=flag_inputs,
         deferred_flags=sorted(comparison_scoped_flags(defn)),
         evidence=evidence,
         gate="passed",
@@ -828,6 +1055,7 @@ _A_BASIS = "用的是哪个口径"
 _A_INPUTS = "这个数是拿哪几个数算出来的"
 #: `D-038 G2` —— 拒答条件成立时，凭什么说它成立
 _A_WHY_HIT = "凭什么说满足了这一条"
+_A_FLAG_MISSING = "判断可比性还缺哪项数据"
 #: `D-038 G3` —— 说「没有这个指标」时，当时有哪些
 _A_REGISTRY = "我们当时有哪些指标"
 #: `G4` —— 说「认不出这家公司」时，当时认得出哪些
@@ -858,10 +1086,30 @@ def _input_lines(defn, inputs: dict, provenance: dict | None = None) -> list:
         where = (provenance or {}).get(path)
         if where:
             出处 = "年报第 " + str(where["page"]) + " 页"
-            if where.get("column_header"):
+            if path == "notes.restatement_flag":
+                出处 += "，查找「" + str(where["column_header"]) + "」列"
+            elif path in {"notes.consolidation_scope_change", "notes.business_combination_type"}:
+                # ScopeChangeReading.page 是章节内容的起点，各子项勾选框可能跨页。
+                出处 += "起，见「合并范围的变更」，请一并检查后续页的勾选项。"
+            elif where.get("column_header"):
                 出处 += "「" + str(where["column_header"]) + "」列"
             out.extend(wrap(出处, indent="        "))
+            if where.get("cell_state") == CellState.EMPTY_CELL.name:
+                out.extend(wrap("年报列有该行，金额栏为空，本次按 0 计算。", indent="        "))
     return out
+
+
+def refusal_reason(answer: Answer) -> str:
+    """真实年报只导出逐项核过的字段，不能把导出缺失归因于公司。"""
+    refusal = answer.refusal or {}
+    if (
+        refusal.get("code") == RefusalCode.UNDEFINED_CONDITION_HIT.name
+        and str(answer.evidence.get("data_source") or "").startswith("annual-report:")
+        and answer.inputs
+        and all(v == _shown(None) for v in answer.inputs.values())
+    ):
+        return "本系统尚未核验所需字段，无法据此计算。缺少核验数据不说明年报里没有披露。"
+    return str(refusal.get("detail") or "（没有给出理由）")
 
 
 def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = None) -> str:
@@ -873,29 +1121,15 @@ def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = No
 
     if answer.refused:
         L.append(_A_REFUSED)
-        L.extend(wrap("· " + str(answer.refusal.get("detail") or "（没有给出理由）")))
-        # 🔴 定义写的拒答理由以「数据源 = 整份年报」为前提（「公司未披露…」）。
-        #    真实数据源只导出人工核对过的字段 ⇒ 这一行不在，**不等于**年报里没有。
-        #    2026-11-01 实测：问茅台 2023 的加权平均 ROE，页面头一句说「公司未披露」，
-        #    而茅台 2023 年报披露了它。合成夹具不加这一句：缺了就是那家虚构公司没有。
-        if (
-            answer.refusal.get("code") == RefusalCode.UNDEFINED_CONDITION_HIT.name
-            and str(answer.evidence.get("data_source") or "").startswith("annual-report:")
-            and answer.inputs
-            and all(v == _shown(None) for v in answer.inputs.values())
-        ):
-            L.extend(
-                wrap(
-                    "· ⚠️ 这条之所以成立，是因为本系统的数据里没有这一行 —— 只导出了"
-                    "人工逐字段核对过的字段。它不说明年报里没有披露：年报可能披露了，"
-                    "只是这个字段还没核对过。"
-                )
-            )
+        L.extend(wrap("· " + refusal_reason(answer)))
         L.append("")
         # `D-038 G2`：拒答条件成立时，把那一条引用的字段连同取值摆出来。
         # 只说「触发了」，读者确认不了「触发得对」。
         if answer.inputs:
-            L.append(_A_WHY_HIT)
+            if str(answer.refusal.get("source") or "").startswith("flags."):
+                L.append(_A_FLAG_MISSING)
+            else:
+                L.append(_A_WHY_HIT)
             L.extend(_input_lines(defn, answer.inputs))
             L.append("")
     else:
@@ -935,6 +1169,10 @@ def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = No
         L.append("可比性标记（不影响算不算得出，影响能不能跨期比）")
         for name in answer.flags:
             L.extend(wrap("· " + str((flag_descriptions or {}).get(name) or name)))
+            if fields := answer.flag_inputs.get(name):
+                values = {path: item["value"] for path, item in fields.items()}
+                locations = {path: item for path, item in fields.items() if "page" in item}
+                L.extend(_input_lines(defn, values, locations))
         for name in answer.deferred_flags:
             L.extend(
                 wrap("· " + str((flag_descriptions or {}).get(name) or name) + "（要有比较期才判得了）")
@@ -962,7 +1200,10 @@ def render_answer(answer: Answer, defn=None, flag_descriptions: dict | None = No
     else:
         L.extend(wrap("· （这一步还没走到数据源）"))
     if answer.entity and answer.period:
-        L.extend(wrap("· 取的是 " + str(answer.entity) + " 的 " + str(answer.period) + " 年那一行"))
+        if (answer.refusal or {}).get("source") in {"answer:数据源", "answer:数据源冲突"}:
+            L.extend(wrap(f"· 查询了 {answer.entity} 的 {answer.period} 年数据，未取得唯一匹配行"))
+        else:
+            L.extend(wrap("· 取的是 " + str(answer.entity) + " 的 " + str(answer.period) + " 年那一行"))
     # 主体是查表查到的时候要说 —— 读者得能核「它认成的是不是我问的那家」。
     # 题面里直接写了六位代码时不印：那一步没有任何可核的东西。
     ent_by = str(answer.evidence.get("entity_resolved_by") or "")
@@ -1087,8 +1328,15 @@ def _execution_pairs(answer: Answer) -> list:
         ("命中的别名", str(ev.get("matched_alias"))),
         ("主体怎么定下来的", str(ev.get("entity_resolved_by"))),
     ]
+    if ev.get("source_pdf_sha256") and ev.get("extraction_sha256"):
+        pairs.extend([
+            ("年报 PDF 完整指纹（SHA-256）", ev["source_pdf_sha256"]),
+            ("抽取结果文件完整指纹（SHA-256）", ev["extraction_sha256"]),
+        ])
     if answer.refused and answer.refusal:
         pairs.append(("拒答理由码", str(answer.refusal.get("code"))))
+        if source := answer.refusal.get("source"):
+            pairs.append(("拒答依据标识", str(source)))
     if answer.value is not None:
         pairs.append(("算出来的数", str(answer.value)))
     return pairs

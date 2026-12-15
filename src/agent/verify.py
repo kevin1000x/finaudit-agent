@@ -35,12 +35,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from enum import Enum
 
 from semantic_layer.explain import wrap
 
-from .answer import Answer, answer_question, render_answer
+from .answer import Answer, answer_question, refusal_reason, render_answer
+from .periods import mask_annual_dates
+from .qualifiers import (
+    PERIOD_WORDS, annotation_parts, heading_basis, is_basis_note, is_display_note, period_marker, separate_scope, source_name_conflict,
+)
+from .quantities import (
+    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, UNIT_PATTERN,
+    ColumnLabels, UnitHeading, amount_labels, comparison_text, compound_amount, compound_ratio, foreign_currency,
+    join_currency_lines, normalize_unit, ratio_labels, ratio_prefix,
+)
 from .intent import (
     _AMBIGUOUS_PREFIX,
     _AMBIGUOUS_SUFFIX,
@@ -50,6 +59,11 @@ from .intent import (
     _is_ideograph,
     _match_alias,
     _match_entities,
+    _mentions,
+    quantity_tail,
+    entity_codes,
+    explicit_entities,
+    sub_annual_period,
 )
 
 __all__ = [
@@ -111,30 +125,48 @@ class ReadAs(Enum):
 #: 切分排在它前面，带千分位的数活不到那一步。注释与事实对不上。
 #:
 #: ⇒ 判据仍然只看标点：半角逗号**两侧都是数字**时不是断句符。
-#: 全角「，」永远不出现在数里，所以只有半角这一个例外。
+#: 全角「，」仅在下方的严格三位分组中转成半角，其余位置照常断句。
 #: ⚠️ 顺带把另一处同形的坑也堵了：`分别是 1,2` 原先会被切成两段、
 #: 两个数各自被判一次 —— 而 `numbers_in()` 抬头写死了「一句话里剩下两个数时
 #: 不挑一个」。不切之后它们落在同一段，由 `extra` 兜成 `NOT_COVERED`。
-_SPLIT = re.compile(r"(?:[。；;！!？?\n，]|(?<![0-9]),|,(?![0-9]))+")
+_SPLIT = re.compile(r"[（(）)]|(?:[。；;！？?\n，]|!(?!\s*=)|(?<!\d),|,(?!\d))+")
+
+# PDF 会在千分位两侧插入空格或换行。只连接数字，不吞下一家公司的代码或年份。
+# 不规则分组留给 _NUMBER 拆成多个数，避免只拿逗号前的部分参与比较。
+_SPACED_COMMA = re.compile(
+    r"(?<!\d{4})(?<=\d)[ \n]*，[ \n]*(?=\d{3}(?!\d))"
+    r"|"
+    r"(?<!\d{6})(?<=\d)[ \n]*,[ \n]*(?!(?:19|20)\d{2}\s*年|\d{6}(?!\d))(?=\d)"
+)
 
 #: 数值。**逗号分组**（`1,477`）要在小数点之前一并吃掉，
 #: 否则 `1,477.5` 会被切成 `1` 与 `477.5` 两个数 —— 两个都是假的。
 _NUMBER = re.compile(
-    r"(?<![\d.])(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(个百分点|百分点|%|％|亿元|亿|万元|万)?"
+    r"(?<![\d.．])((?:[-−－负+]\s*)?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:[.．]\d+)?|[.．]\d+))"
+    r"\s*(" + UNIT_PATTERN + ")?", re.IGNORECASE,
+)
+_NUMERIC_TRANSLATION = str.maketrans({"−": "-", "－": "-", "负": "-", "．": ".", ",": "", " ": ""})
+# 仅作拒判。当前五态中的一致与不一致比较的是单个等值声明。
+_NON_EQUALITY = re.compile(
+    r"[<>＜＞≥≤≠≧≦]|!\s*=|超过|超出|高于|低于|多于|少于|大于|小于|至少|至多|"
+    r"不及|不足|不到|不满|不超|不等于|不为|不是|并非|未达|以上|以下|以内|以外|"
+    r"高出|低过|[较比](?:同行业?|行业|同业|预算|预期)(?:平均)?(?:水平|值)?[高低多少]|"
+    r"[上下]限|[%％‰]多|(?:超|破|不止|最[多少]|接近|逼近)(?=[-−－负+]?[\d.．])|"
+    r"突破|逾|[（(]\s*[-−－负+]?\s*[\d.．]|[\d%％‰元万亿天]\s*(?:至|到|[~～])"
 )
 
-#: 单位 → 倍率。
-_SCALE = {
-    None: Decimal(1),
-    "%": Decimal("0.01"),
-    "％": Decimal("0.01"),
-    "个百分点": Decimal("0.01"),
-    "百分点": Decimal("0.01"),
-    "亿": Decimal(10) ** 8,
-    "亿元": Decimal(10) ** 8,
-    "万": Decimal(10) ** 4,
-    "万元": Decimal(10) ** 4,
-}
+
+def _compatible_unit(metric_id: str, unit: str | None) -> bool:
+    if unit is None:
+        return True
+    if metric_id in AMOUNT_METRICS:
+        return unit in AMOUNT
+    if metric_id.endswith("_turnover_days"):
+        return unit == "天"
+    if unit == "次":
+        return metric_id == "total_asset_turnover"
+    return unit in RATIOS
+
 
 #: 🔴 **这两个单位说的是「差」，不是「水平」。**
 #: 「同比提升 1.2 个百分点」断言的是两年净利率之**差**，而本系统这一层
@@ -161,33 +193,6 @@ _DELTA_UNITS = frozenset({"个百分点", "百分点"})
 #:
 #: 🔴 **例外见 `_says_change()`**：词命中在**指标名自己里面**时不算 ——
 #: 「营业收入同比增长率 18%」里的「同比」「增长」是那个指标的名字，不是一个变动修饰。
-#: **比年度更细的期间**。`metrics/` 20 份定义全是 `period_type: annual`，
-#: 拿一个年度值去核一条季度 / 半年度声明，是又一个「看起来完全正常的错判定」——
-#: 独立复核（2026-09-11）实测：「600519 2023 年前三季度速动比率 3.67」
-#: 当场判「✅ 一致」，而那个 3.67 是**全年**的数，报告一个字都没提期间对不上。
-#: 与 `_DELTA_WORDS` 同一条理由（只用于拒答方向），也同一条限制（是一张人列的表）。
-_SUB_ANNUAL_WORDS = (
-    "季度",
-    "季报",
-    "半年",
-    "中期",
-    "上半年",
-    "下半年",
-    "前三季",
-    "Q1",
-    "Q2",
-    "Q3",
-    "Q4",
-    "H1",
-    "H2",
-)
-
-#: 金额单位。跟在一串数字后面时，那串数字是**金额**，不是股票代码。
-#: 「自由现金流 639735 万元」里的 `639735` 曾被 `_ENTITY` 当成六位代码遮掉，
-#: 于是整段被降级成「一个提问」，再被拒成「数据源里没有 639735 的 2023 年数据」。
-#: 券商结论里「万元」口径的六位数金额极常见（`747340`、`639735`）。
-_MONEY_UNITS = ("万元", "亿元", "万", "亿", "元")
-
 _DELTA_WORDS = (
     "同比",
     "环比",
@@ -201,6 +206,19 @@ _DELTA_WORDS = (
     "减少",
     "改善",
     "恶化",
+    "下滑",
+    "下跌",
+    "上涨",
+    "降至",
+    "增至",
+)
+
+# 「合并范围变动后」没有在声明变动数。「变动」等仅在直接修饰数值时生效。
+# 这些词不加入 _DELTA_WORDS，后者还用于判断能否沿用前一句主体。
+_CHANGE_AT_VALUE = re.compile(
+    r"(?<![无未])(?:变[动化](?:幅度|率|额|量)?|[涨跌增降]幅|增速|回升|[上下][行调]|"
+    r"收窄|扩大|缩小|增减|增厚|扩张|[涨跌升降增减])"
+    r"(?=(?:[（(]?[%％‰])?[）)]?(?:为|是|达|了|[:：=])?(?:约为?)?[-−－负+]?[\d.．])"
 )
 
 
@@ -245,6 +263,7 @@ class Claim:
             "asked": self.asked,
             "stated_value": None if self.stated is None else str(self.stated.value),
             "stated_text": None if self.stated is None else self.stated.text,
+            "stated_tolerance": None if self.stated is None else str(self.stated.tolerance),
             "reason": self.reason,
             "inherited": self.inherited,
             "answer": None if self.answer is None else self.answer.to_dict(),
@@ -279,33 +298,16 @@ class VerifyReport:
         return got
 
 
-def _is_money(text: str, end: int) -> bool:
-    """`text[end:]` 是不是紧跟着一个金额单位（允许中间有空格）。"""
-    tail = text[end:].lstrip()
-    return any(tail.startswith(u) for u in _MONEY_UNITS)
+def _mask(text: str, registry=None) -> str:
+    """只遮掉意图解析认定的代码与年份，等宽替换以保留原文位置。"""
+    # 不使用空格，符号和单位的可选间距不能跨越代码或年份。
+    chars = list(mask_annual_dates(text))
+    for match in entity_codes(text, registry):
+        chars[match.start():match.end()] = "▧" * len(match.group())
+    return _PERIOD.sub(lambda m: "▧" * len(m.group()), "".join(chars))
 
 
-def _mask(text: str) -> str:
-    """把六位代码与年份**换成等长的占位**，这样剩下的数字才是「用户写的那个数」。
-
-    等长是要紧的：换成不等长会让匹配到的位置对不回原文。
-    占位用全角空格而不是别的字符 —— 它不是数字、不是汉字、也不构成新的词。
-
-    🔴 **后面紧跟金额单位的六位数不遮**（`_MONEY_UNITS`）：那是金额，不是代码。
-    不加这一条，「自由现金流 639735 万元」整段会被读成「一个提问」——
-    独立复核 2026-09-11 实测。
-    """
-
-    def 遮代码(m):
-        if _is_money(text, m.end()):
-            return m.group(0)
-        return "　" * len(m.group(0))
-
-    out = _ENTITY.sub(遮代码, text)
-    return _PERIOD.sub(lambda m: "　" * len(m.group(0)), out)
-
-
-def numbers_in(text: str) -> list:
+def numbers_in(text: str, registry=None) -> list:
     """这句话里**所有**用户写下的数（先遮掉主体与期间）。
 
     🔴 **不是只找第一个。** 一句话里剩下两个数时，「要核的是哪一个」没有答案：
@@ -318,25 +320,79 @@ def numbers_in(text: str) -> list:
 
     ⇒ 交出**全部**，由 `_judge()` 在多于一个时拒答。
     """
-    masked = _mask(text)
+    masked = _mask(text, registry)
     return [m for m in _NUMBER.finditer(masked)]
 
 
-def _as_stated(m):
-    raw, unit = m.group(1), m.group(2)
+def _as_stated(m, *, unit_override=None, prefix_sign="", original=None):
+    raw = m.group(1)
+    unit = unit_override or (normalize_unit(m.group(2)) if m.group(2) else None)
     try:
-        base = Decimal(raw.replace(",", ""))
+        base = Decimal((prefix_sign + raw).translate(_NUMERIC_TRANSLATION))
     except InvalidOperation:  # pragma: no cover - 正则已经保证它是个数
         return None
-    scale = _SCALE[unit]
+    # 不支持的单位在判定之前拒绝，不将未换算的数拿去比较。
+    scale = SCALE.get(unit, Decimal(1))
     # 末位所在的十进制位：`Decimal("50.6").as_tuple().exponent` 是 -1。
     ulp = Decimal(10) ** base.as_tuple().exponent
-    return StatedValue(
-        text=m.group(0).strip(),
-        unit=unit,
-        value=base * scale,
-        tolerance=ulp * scale / 2,
-    )
+    # Decimal 的默认 28 位精度可能把末位差异抹去。倍率都是 10 的整数次幂。
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(raw) + 10)
+        return StatedValue(
+            text=original or m.group(0).strip(),
+            unit=unit,
+            value=base * scale,
+            tolerance=ulp * scale / 2,
+        )
+
+
+def _apply_units(stated, number, seg, qualified, heading: UnitHeading, metric_id: str):
+    """单位只影响声明及其容差。交给取数层的指标、字段和年度均已确定。"""
+    monetary = metric_id in AMOUNT_METRICS
+    labels = amount_labels(seg)
+    ratios = ratio_labels(seg)
+    inherited = ()
+    if monetary:
+        labels += heading.units
+        denomination = heading.currency or ("人民币" if heading.yuan and not heading.units else None)
+        inherited = tuple(u for u in (denomination, *heading.units) if u)
+    elif _compatible_unit(metric_id, "%"):
+        ratios += heading.ratios
+        inherited = heading.ratios
+
+    if compound_ratio(seg) or (monetary and (heading.unsupported_amount or compound_amount(seg))):
+        return stated, True, inherited
+    if heading.unsupported_ratio and _compatible_unit(metric_id, "%"):
+        return stated, True, inherited
+
+    prefix = ratio_prefix(qualified, number.start())
+    if prefix:
+        # 「百分之91.96%」重复声明倍率。「负百分之-91.96」有两个符号。
+        if prefix.conflict or stated.unit or (prefix.sign and number[1][0] in "-−－负+"):
+            return stated, True, inherited
+        ratios += (prefix.symbol,)
+
+    if labels and ratios:
+        return stated, True, inherited
+    if labels:
+        units = labels + ((stated.unit,) if stated.unit not in (None, "人民币") else ())
+        conflict = not monetary or len({AMOUNT.get(unit) for unit in units}) != 1
+        if not conflict and stated.unit in (None, "人民币"):
+            stated = _as_stated(number, unit_override=labels[0])
+        return stated, conflict, inherited
+    if ratios:
+        units = ratios + ((stated.unit,) if stated.unit else ())
+        conflict = (
+            not _compatible_unit(metric_id, "%") or any(unit not in RATIOS for unit in units)
+            or len({RATIOS[unit] for unit in units}) != 1
+        )
+        if not conflict and stated.unit is None:
+            stated = _as_stated(
+                number, unit_override=ratios[0], prefix_sign=prefix.sign if prefix else "",
+                original=qualified[prefix.start:number.end()].strip() if prefix else None,
+            )
+        return stated, conflict, inherited
+    return stated, False, inherited
 
 
 def stated_value(text: str):
@@ -358,13 +414,40 @@ def _says_change(seg: str, alias) -> str | None:
     把它读成变动就把一个本来能核的声明拒掉了。
     ⇒ 先把命中的别名从句子里挖掉，再看剩下的部分。
     """
-    剩下 = seg
+    剩下 = comparison_text(seg)
     if alias:
-        剩下 = 剩下.replace(str(alias), "")
+        剩下 = 剩下.replace("".join(str(alias).split()), "")
     for 词 in _DELTA_WORDS:
         if 词 in 剩下:
             return 词
-    return None
+    match = _CHANGE_AT_VALUE.search(剩下)
+    return match.group() if match else None
+
+
+# PDF 换行可能恰好落在数与单位、范围或比较限定词之间。
+_CONTINUATION = re.compile(
+    r"(?<=\d)\n(?=" + HEADING_UNIT + r")"
+    r"|(?<=[\d%％‰‱成元万亿天倍次币])\n(?=[~～至到]\s*(?:[百千万]分之)?[-−－负+\d.])"
+    r"|(?<=[~～至到])\n(?=(?:[百千万]分之)?[-−－负+\d.])",
+    re.IGNORECASE,
+)
+# 断行可在连接词任意一侧。下一行以代码或年份开头时，短横线可能是列表符号。
+_WRAPPED_RANGE = re.compile(
+    r"(?<=[\d%％‰‱成元万亿天倍次币])\s*(?:以\s*(?=[上下内外])|"
+    r"(?:[-－−–—]{1,2}|[和与])\s*(?=(?:[百千万]分之)?(?:[-−－负+] ?)?"
+    r"(?!(?:19|20|１９|２０)\d{2} ?(?:年|[QＱ] ?[1-4１-４]|[HＨ] ?[12１２]|"
+    r"(?:[-－./．／] ?\d{1,2} ?){2}(?!\d)))"
+    # 600309.SH 是代码。点后接数字才是小数，明示单位的六位数或八位数仍作区间端点。
+    r"(?!(?:\d{6}|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))"
+    r"(?!\d|[.．]\d|\s*" + HEADING_UNIT + r"))[\d.．]))",
+    re.IGNORECASE,
+)
+
+
+def _normalize_lines(text: str) -> str:
+    # 复制多段文档时各段可能各带一个 BOM。视作空白，不能把两侧数字拼成一个数。
+    text = text.replace("\ufeff", " ")
+    return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
 
 
 def split_segments(text: str) -> list:
@@ -375,7 +458,25 @@ def split_segments(text: str) -> list:
     `NOT_CHECKABLE` 兜住 —— 多出一条「不是可核声明」是**正当输出**，
     不是缺陷。
     """
-    return [seg for seg in (s.strip() for s in _SPLIT.split(text)) if seg]
+    text = join_currency_lines(_normalize_lines(text))
+    text = _SPACED_COMMA.sub(",", text)
+    text = _CONTINUATION.sub(" ", text)
+    text = _WRAPPED_RANGE.sub(lambda m: m[0].replace("\n", " "), text)
+    # 括号中的逗号或换行不能拆掉声明的口径说明。按深度处理嵌套，保留原文。
+    segments = []
+    start = depth = 0
+    for mark in _SPLIT.finditer(text):
+        if mark.group() in "（(":
+            depth += 1
+        elif mark.group() in "）)":
+            depth = max(0, depth - 1)
+        elif not depth:
+            if segment := text[start:mark.start()].strip():
+                segments.append(segment)
+            start = mark.end()
+    if tail := text[start:].strip():
+        segments.append(tail)
+    return segments
 
 
 #: 一次请求最多核几条。**这不是礼貌边界，是一道真的闸门。**
@@ -408,26 +509,6 @@ class _Blocked:
     why: str
 
 
-#: 相对时间。写了它的一句话说的**不是**前一句那一年：
-#: 「贵州茅台 2023 年毛利率 91.96%，去年毛利率 91.87%」的第二条说的是 2022。
-#: 承接 2023 就是拿 2023 的数去否定一条关于 2022 的声明 —— 2026-11-01 实测判了 ❌。
-#: 与 `_DELTA_WORDS` 同一条理由：只用于拒答方向，漏收的后果是退回原来的承接。
-#: 长的排前面：命中的词要原样印进理由，「上年同期」不能只印出「上年」。
-_RELATIVE_PERIOD_WORDS = (
-    "上年同期",
-    "去年同期",
-    "上一年度",
-    "上一年",
-    "上年",
-    "去年",
-    "前年",
-    "今年",
-    "明年",
-    "往年",
-    "同期",
-    "上期",
-)
-
 #: 指标名前面出现时，**单独成不了一个主体**的词：指代、连接、同一期间的限定。
 #:
 #: ⚠️ 又是一张人列的词表，而且方向与 `_DELTA_WORDS` 相反 —— 它**放行承接**，
@@ -453,37 +534,52 @@ _SUBJECTLESS_WORDS = tuple(
 
 
 def _subject_written(seg: str, registry) -> str | None:
-    """这一句在指标名前面，是不是写着一个**我认不出的主体**。是就返回那截原文。
+    """指标前或指标后的括注是否写了无法识别的主体。是就返回那截原文。
 
     只在 `_entity_in()` 一个主体都没认出来时调用。锚点按序取：认出的指标名、
-    近似命中的那个说法、年份。三样都没有就不判 —— 那时分不清哪一截是主体、
-    哪一截是一个认不出的指标名，而那句话本来就会因为认不出指标名被拒。
+    近似命中的那个说法。没有指标时检查整段，以免未知的独立公司标题沿用前一主体。
 
     🔴 判据是「剩下的字」，不是「像不像公司名」：后者要编一张公司名词表，
     而覆盖面之外的公司正是这张表永远收不全的那些。
 
-    写了比年度更细期间的句子不判：`_judge()` 第一道就把它拒了，
-    而「第四季度」里的「第四」会被当成一个主体印回理由里。
+    季度或月份也可能带有新主体。只去掉期间，以免把「第四季度」当成公司。
     """
-    if any(词 in seg for 词 in _SUB_ANNUAL_WORDS):
-        return None
+    if period := sub_annual_period(seg):
+        seg = seg.replace(period, " ")
     alias, near = _match_alias(registry, seg)
     说法 = alias or (near[0] if near else None)
-    if 说法:
-        锚 = seg.find(说法)
-    else:
-        年 = _PERIOD.search(seg)
-        锚 = 年.start() if 年 else 0
-    if 锚 <= 0:
+    锚 = seg.find(说法) if 说法 else len(seg)
+    if 锚 > 0 and (unknown := _unrecognized_subject(seg[:锚])):
+        return unknown
+    # 同业对照常把主体写在指标名或数值后。逐段检查括注，包括嵌套内容，
+    # 不能因为其中一项是已知的单位、分母或年度而放行整段。
+    # 指标本身也可能在括号内，例如「（毛利率：某公司）」。保留开括号的位置。
+    if not 说法:
         return None
-    head = _ENTITY.sub(" ", _PERIOD.sub(" ", seg[:锚]))
+    suffix = re.sub(r"[^（）()]", " ", seg[:锚]) + seg[锚 + len(说法):]
+    for note in annotation_parts(suffix):
+        part = "".join(note.split())
+        if not part or is_basis_note(part, registry):
+            continue
+        if unknown := _unrecognized_subject(part):
+            return unknown
+    return None
+
+
+def _unrecognized_subject(text: str) -> str | None:
+    head = _ENTITY.sub(" ", _PERIOD.sub(" ", text))
     原文 = " ".join(head.split())
-    for 词 in _SUBJECTLESS_WORDS + _RELATIVE_PERIOD_WORDS + _DELTA_WORDS:
+    if re.search(r"[A-Za-z]\s*公司|公司\s*[A-Za-z]", head):
+        return 原文
+    # 先去掉完整的「上个报告期」，避免只去掉「报告期」后将「上个」误作新主体。
+    if relative := period_marker(head):
+        head = re.sub(r"\s*".join(relative), " ", head)
+    for 词 in PERIOD_WORDS + _SUBJECTLESS_WORDS + _DELTA_WORDS:
         head = head.replace(词, " ")
     剩下 = "".join(
         ch
         if (_is_ideograph(ch) and ch not in _BOUNDARY_CHARS)
-        or (ch.isascii() and ch.isalpha())
+        or (ch.isascii() and ch.isalpha()) or "Ａ" <= ch <= "Ｚ" or "ａ" <= ch <= "ｚ"
         else " "
         for ch in head
     )
@@ -491,19 +587,6 @@ def _subject_written(seg: str, registry) -> str | None:
     if not any(not (片.isascii() and len(片) < 2) for 片 in 剩下.split()):
         return None
     return 原文
-
-
-def _relative_period_in(seg: str, registry) -> str | None:
-    """这一句写了相对时间吗（「去年」「上年同期」）。返回命中的那个词。
-
-    与 `_says_change()` 同一个做法：先把指标名挖掉，词要落在指标名之外。
-    """
-    alias, _near = _match_alias(registry, seg)
-    剩下 = seg.replace(alias, "") if alias else seg
-    for 词 in _RELATIVE_PERIOD_WORDS:
-        if 词 in 剩下:
-            return 词
-    return None
 
 
 def _period_in(seg: str):
@@ -537,9 +620,7 @@ def _entity_in(seg: str, source, registry):
     ⇒ **判据只能有一处实现。** 顺序也照搬：先六位代码，后公司简称。
     """
     # 与 `_mask` 同一条判据：后面紧跟金额单位的六位数是金额，不是代码。
-    codes = sorted(
-        {m.group(1) for m in _ENTITY.finditer(seg) if not _is_money(seg, m.end())}
-    )
+    codes = explicit_entities(seg, getattr(source, "entity_names", None), registry)
     if len(codes) > 1:
         return AMBIGUOUS
     if codes:
@@ -558,31 +639,46 @@ def _entity_in(seg: str, source, registry):
     return got[0] if len(got) == 1 else AMBIGUOUS
 
 
+def _compare(stated: StatedValue, actual: Decimal) -> tuple[bool, str]:
+    """以声明精度的半个末位为界，先用原值判断，再按声明单位显示。"""
+    if not actual.is_finite():
+        raise InvalidOperation
+    scale = SCALE[stated.unit]
+    unit = stated.unit or ""
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(stated.text) + 12, len(actual.as_tuple().digits) + 12)
+        low = (stated.value - stated.tolerance) / scale
+        high = (stated.value + stated.tolerance) / scale
+        ref = actual / scale
+        ok = low <= ref <= high
+        # 简写不能让边界外的数看似在区间内。若四舍五入会改变判定，显示完整值。
+        shown = round(ref, 6)
+        if (low <= shown <= high) != ok:
+            shown = ref
+        prefix = "约为" if shown != ref else "为"
+        value = format(shown.normalize(), "f") + unit
+        interval = f"[{low:f}{unit}, {high:f}{unit}]"
+        return ok, f"{prefix} {value}，按声明精度允许的区间为 {interval}"
+
+
 def _judge(
     answer: Answer,
     stated: StatedValue,
     registry,
     seg: str,
     extra: list,
-    own_entity=None,
+    heading_currency: str | None = None,
+    unit_conflict: bool = False,
 ) -> tuple:
     """`(判定, 理由)`。**这是全模块唯一决定五态的地方。**
 
     `extra` 是这句话里**除 `stated` 之外**还剩的数；非空即拒答。
-    `own_entity` 是本层认出的主体（`None` = 这句话里没有）——
-    用来发现「下游把一串金额认成了股票代码」，见下面那一段。
     """
-    # 比年度更细的期间：本层只有年度值，拿它核季度声明是又一个静默错判。
-    # **排在最前**，因为它是整句的性质，与这句话里有几个数无关。
-    for 词 in _SUB_ANNUAL_WORDS:
-        if 词 in seg:
-            return (
-                Verdict.NOT_COVERED,
-                "这句话里的「" + 词 + "」说明它讲的是一个**比年度更细的期间**，"
-                "而本系统的 20 份口径定义全部是年度口径（`period_type: annual`）。"
-                "拿一个全年的数去核它会判出一个看起来正常的错结论，所以不核。",
-            )
-
+    if 词 := sub_annual_period(seg):
+        return (
+            Verdict.NOT_COVERED,
+            "「" + 词 + "」指向比年度更细的期间。本系统只能核查年度值。",
+        )
     if extra:
         别的 = "、".join(m.group(0).strip() for m in extra)
         return (
@@ -592,6 +688,14 @@ def _judge(
             "并列（「分别是 a 和 b」）都长这样。挑一个来核会得出一个"
             "看起来正常的错判定，所以不挑。一句一个数再试一次。",
         )
+    if "分别" in seg and "," in stated.text:
+        return Verdict.NOT_COVERED, "无法区分并列数值与千分位分组，请将每个金额写为单独的声明。"
+    if _NON_EQUALITY.search(comparison_text(_mask(seg))):
+        return (
+            Verdict.NOT_COVERED,
+            "这里只核查单个等值声明。请确认比较关系或括号内金额的正负号，写成明确的数值。",
+        )
+
     if stated.is_delta:
         # 见 `_DELTA_UNITS` 的注释：「差」与「水平」不是一回事。
         return (
@@ -601,21 +705,18 @@ def _judge(
             "看起来正常的错判定，所以不比。",
         )
     if answer.refused:
-        理由 = str((answer.refusal or {}).get("detail") or "（没有给出理由）")
-        # 🔴 **下游把一串金额认成了股票代码时，说清楚。**
-        #    「自由现金流 639735 万元」会拒成「数据源里没有 639735 的数据」——
-        #    读者看不出 639735 是他自己写的金额。判错了不藏（`D-041` §2）。
-        # 判据是「下游认的主体与本层认的不是同一个，而它恰好就是那串金额」。
-        # 本层已经排除了紧跟金额单位的六位数（`_MONEY_UNITS`），下游没有。
-        if answer.entity is not None and str(answer.entity) != str(own_entity or ""):
-            if str(answer.entity) in stated.text:
-                理由 += (
-                    "　⚠️ 注意：「" + str(answer.entity) + "」是你写的**金额**，"
-                    "而下游把这串六位数字当成了股票代码"
-                    + ("，把「" + str(own_entity) + "」挤掉了" if own_entity else "")
-                    + "。把金额换个写法（例如「63.97 亿元」）再试一次。"
-                )
-        return Verdict.NOT_COVERED, 理由
+        return Verdict.NOT_COVERED, refusal_reason(answer)
+
+    unit_warning = ""
+    currency = foreign_currency(seg)
+    if answer.metric_id in AMOUNT_METRICS:
+        currency = currency or heading_currency
+    if currency:
+        unit_warning = f"声明中的单位「{currency}」涉及外币，无法与人民币直接换算，未作数值比较。"
+    elif unit_conflict:
+        unit_warning = "声明单位与指标或其他单位标注冲突，未作数值比较。"
+    elif not _compatible_unit(answer.metric_id or "", stated.unit):
+        unit_warning = f"声明中的单位「{stated.unit}」与指标不匹配或无法换算，未作数值比较。"
 
     defn = registry.definitions.get(answer.metric_id) if answer.metric_id else None
     display = getattr(defn, "display_name", None)
@@ -644,17 +745,18 @@ def _judge(
             "你写的说法不在别名表里，是**模型**把它归到了「" + str(alias) + "」这一条上。"
             "那一步是替你做的一次口径判断 —— 本系统按「" + str(display) + "」算出 "
             + str(answer.value) + "。换一条别名就是另一个口径、另一个数，"
-            "所以这里不写「一致」。",
+            "所以这里不写「一致」。" + unit_warning,
         )
+    if unit_warning:
+        return Verdict.NOT_COVERED, unit_warning
 
-    ok = False
     try:
-        ok = abs(Decimal(str(answer.value)) - stated.value) <= stated.tolerance
-    except (InvalidOperation, ValueError, TypeError):  # pragma: no cover
-        ok = False
+        ok, detail = _compare(stated, Decimal(str(answer.value)))
+    except (InvalidOperation, ValueError, TypeError):
+        return Verdict.NOT_COVERED, "没有有效的有限数值可供核查。"
 
     对上没 = "对得上" if ok else "对不上"
-    本系统 = "本系统按「" + str(display) + "」算出 " + str(answer.value)
+    本系统 = "「" + str(display) + "」" + detail
 
     # 🔴 **口径未声明优先于一致 / 不一致。判据有两条，并联。**
     #
@@ -714,6 +816,34 @@ def _judge(
     )
 
 
+_COLUMN_CODE = re.compile(
+    r"(?:(?:证券|股票)?代码\s*[:：]?\s*)?(?<!\d)(?:(?:SH|SZ|BJ)\.?)?\d{6}(?:\.(?:SH|SZ|BJ))?(?!\d)", re.I,
+)
+_COLUMN_YEAR = re.compile(_PERIOD.pattern + r"(?:度(?:报告)?)?")
+_COLUMN_SCOPE = re.compile(
+    r"^(?:[（(]([^（）()]+)[）)]|([^（）()]+?))(?=\s*(?:[（(]|(?:金额|比例|货币)?单位|币[别种]))"
+)
+
+
+def _column_labels(seg: str, source) -> ColumnLabels:
+    """只移除表头中的主体和年度，再要求剩下的整段是单位。
+
+    在确认没有待核数值后调用。这里只找标签，主体的匹配与边界检查仍用原文。
+    「贵州茅台2023年（%）」可以沿用，「贵州茅台2023年毛利率（%）」不能约束下一指标。
+    """
+    label = _COLUMN_YEAR.sub(" ", mask_annual_dates(seg).replace("▧", " "))
+    label = _COLUMN_CODE.sub(" ", label)
+    for name in dict.fromkeys(n for _, n in _mentions(seg, getattr(source, "entity_names", None) or {})):
+        label = label.replace(name, " ")
+    label = re.sub(r"[（(][）)]", "", "".join(label.split()))
+    if left := _COLUMN_SCOPE.match(label):
+        if is_display_note(left[1] or left[2]):
+            label = label[left.end():]
+    # 括注共用一对括号时，「亿元、美元」要分别检查。不能让闭括号掩盖币种。
+    parts = [p for p in re.split(r"[（）()、/／或，,；;]", label) if p and not is_display_note(p)]
+    return ColumnLabels.parse(label, parts)
+
+
 def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport:
     """一段话 → 一份核查报告，或者（没有待核数值时）今天那条问答路径。
 
@@ -722,11 +852,24 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     `registry` / `source` / `ask_model` 与 `answer_question` 同义，原样透传 ——
     本模块**不自己 import 任何 LLM 客户端**，那条边界在这里与 `intent.py` 一样成立。
     """
-    normalized = " ".join(str(text).split())
+    normalized = _normalize_lines(str(text))
     segments = split_segments(normalized)
 
     # `D-041` §1 的判据：整段里有没有一个没被主体 / 期间消耗掉的数值。
-    if not any(stated_value(seg) for seg in segments):
+    # 同一请求内的重复列头仅解析一次。只缓存无待核数值的短语，不跨请求留原文。
+    columns = {}
+
+    def column_for(segment: str) -> ColumnLabels:
+        if segment not in columns:
+            columns[segment] = _column_labels(segment, source)
+        return columns[segment]
+
+    seen_labels = {}
+    for seg in segments:
+        if numbers_in(seg, registry) or (seen_labels and quantity_tail(seg, registry) in seen_labels):
+            break
+        column_for(seg).note_units(seen_labels)
+    else:
         return VerifyReport(
             text=normalized,
             read_as=ReadAs.QUESTION,
@@ -740,12 +883,27 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
     #: 报告印的是「承自前一句」，承接的就得是前一句立下的那个，不是第一句的。
     #: 写下的东西认不出或认不准时是 `_Blocked`，见那个类。
     ctx_entity = None
+    ctx_names = ()
     ctx_period = None
+    # 独立标题的限定也约束下一条写全公司和年份的声明。公司和年份始终单独判断。
+    口径限定 = []
+    期间限定 = []
+    heading = UnitHeading()
+    # 仅用于数字遮罩。不完整表头里的单位也足以说明紧随的六位数不能用作公司代码。
+    hints = {}
     #: 已经打出去几次问。见 `MAX_CHECKABLE_CLAIMS` 的注释。
     问过 = 0
 
     for seg in segments:
-        找到 = numbers_in(seg)
+        # 只有登记指标后的六位整数需要把标题带回题面，保证断句与问答按同一规则识别代码。
+        unit_prefix = ""
+        kind = quantity_tail(seg, registry) if hints else None
+        if kind == "amount" and kind in hints:
+            unit_prefix = f"（金额单位：{hints[kind]}）"
+        elif kind == "ratio" and kind in hints:
+            unit_prefix = f"（比例单位：{hints[kind]}）"
+        qualified = unit_prefix + seg
+        找到 = numbers_in(qualified, registry)
         stated = _as_stated(找到[0]) if 找到 else None
         extra = 找到[1:]
 
@@ -753,21 +911,48 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         #    两件事分开认：一句话可以写了公司没写年份（「万华化学的资产负债率 62%」），
         #    那时该承接的只有年份，**主体绝不能承接** —— 否则报告会拿茅台的数
         #    去否定一条关于万华化学的声明，还印一句「承自前一句」当作交代。
-        own_e = _entity_in(seg, source, registry)
+        own_e = _entity_in(qualified, source, registry)
         own_p = _period_in(seg)
         # 🔴 **认不出的主体也是主体**（2026-11-01 实测）。「宁德时代 2023 年毛利率
         #    91.96%」跟在一句茅台后面时曾判 ✅ 一致 —— `own_e` 是 `None`，
         #    于是承接了茅台。认不出 ≠ 没写。
         生主体 = _subject_written(seg, registry) if own_e is None else None
-        相对 = _relative_period_in(seg, registry) if own_p is None else None
+        相对 = period_marker(seg)
+        范围 = separate_scope(seg)
+        分母 = heading_basis(seg, registry) if stated is None else None
+        if 分母 and 分母 != "分母" and "".join(seg.split()) in (分母, f"（{分母}）", f"({分母})"):
+            # 纯限定短语不构成新主体。有任何额外文字时保留主体边界检查。
+            生主体 = None
 
-        if own_e is AMBIGUOUS:
+        column = column_for(seg) if stated is None else None
+        if column is not None:
+            column.note_units(hints)
+            if column.complete:
+                生主体 = None
+
+        if 范围:
+            下一主体 = _Blocked(
+                "前文有「" + 范围 + "」限定，请在同一句写明主体、指标和口径"
+            )
+        elif own_e is AMBIGUOUS:
             下一主体 = _Blocked(
                 "前面最近一次写主体的那句话里不止一家公司，或者公司名踩了边界，"
                 "我认不准是哪一家"
             )
         elif own_e is not None:
             下一主体 = own_e
+            # 不能只保存代码。下一句可能切换年度，届时同码记录来自另一份文件。
+            names = getattr(source, "entity_names", None) or {}
+            ctx_names = tuple(dict.fromkeys(name for _, name in _mentions(seg, names)))
+            if "（" in seg or "(" in seg:
+                # 标题、缺年度等情形都可能在选取年报前结束。这里先检查公司与代码，
+                # 即使年份只在下一行出现，也不能把标题中的代码直接传给下一行。
+                natures = getattr(source, "entity_natures", None) or {}
+                known = {name for name, code in names.items() if code == own_e and natures.get(name) == "real"}
+                if known:
+                    alias, _ = _match_alias(registry, seg)
+                    if unknown := source_name_conflict(seg, own_e, known.union(ctx_names), alias, registry):
+                        下一主体 = _Blocked(f"前文的「{unknown}」与登记主体无法核对，请重新写明公司")
         elif 生主体:
             下一主体 = _Blocked(
                 "前面最近一次写主体的那句话写的是「" + 生主体 + "」，"
@@ -775,18 +960,29 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             )
         else:
             下一主体 = ctx_entity
-        if own_p is AMBIGUOUS:
+        非年度 = sub_annual_period(seg)
+        if 非年度:
+            下一期间 = _Blocked("前一句的「" + 非年度 + "」是比年度更细的期间")
+        elif own_p is AMBIGUOUS:
             下一期间 = _Blocked("前面最近一次写期间的那句话写了不止一个年份，我不挑一个")
+        elif 相对:
+            下一期间 = _Blocked("前文的「" + 相对 + "」不能直接按本年或期末取数")
         elif own_p is not None:
             下一期间 = own_p
-        elif 相对:
-            下一期间 = _Blocked(
-                "前面最近一次写期间的那句话写的是「" + 相对 + "」，那是相对时间"
-            )
         else:
             下一期间 = ctx_period
 
+        if column is not None:
+            # 指标括注只描述该指标。未认全的表头若带明确倍率，不能直接回退到裸值比较。
+            if isinstance(下一主体, _Blocked) or isinstance(下一期间, _Blocked):
+                column = ColumnLabels()
+            elif not column.complete and (column.units or column.ratios) and _match_alias(registry, seg)[0]:
+                column = ColumnLabels()
+        heading.advance(seg, own_e, own_p, column=column)
+        heading.bind(下一主体, 下一期间)
         if stated is None:
+            口径限定.extend(word for word in (范围, 分母) if word)
+            期间限定.extend(word for word in (相对, 非年度) if word)
             # 这一句不可核，但主体与期间可能就写在它里面，留给后面用。
             ctx_entity, ctx_period = 下一主体, 下一期间
             claims.append(
@@ -824,7 +1020,7 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
         if own_e is None and ctx_entity is not None:
             if 生主体:
                 没承.append(
-                    "没有沿用前一句的主体：这句话在指标名前面还写了「" + 生主体
+                    "没有沿用前一句的主体：这句话还写了「" + 生主体
                     + "」，我分不清它是不是另一家公司 —— 是的话，"
                     "沿用前一句的主体就是拿那家公司的数去核它。"
                 )
@@ -833,7 +1029,16 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             else:
                 前缀 += ctx_entity + " "
                 承.append("主体 " + ctx_entity)
-        if own_p is None and ctx_period is not None:
+                if ctx_names and isinstance(下一期间, int):
+                    # 仅比对来源登记的名称。同码异名时把原名交还问答层核对，
+                    # 不能靠省略名称把前文的来源冲突变成一次成功的取数。
+                    selected = source.at(ctx_entity, 下一期间)
+                    if selected.found and any(
+                        selected.entity_names.get(name) != ctx_entity for name in ctx_names
+                    ):
+                        前缀 += " ".join(ctx_names) + " "
+                        承.append("名称「" + "、".join(ctx_names) + "」")
+        if own_p is None and not 非年度 and ctx_period is not None:
             if 相对:
                 没承.append(
                     "没有沿用前一句的期间：这句话写的是「" + 相对
@@ -844,17 +1049,44 @@ def read_input(text: str, registry, source=None, ask_model=None) -> VerifyReport
             else:
                 前缀 += str(ctx_period) + "年 "
                 承.append("期间 " + str(ctx_period) + " 年")
-        asked = (前缀 + seg) if 前缀 else seg
-        inherited = "、".join(承) + " 承自前一句" if 承 else None
-
+        for 限定 in dict.fromkeys(口径限定 + 期间限定):
+            前缀 += "（" + 限定 + "）"
+            承.append("前文限定「" + 限定 + "」")
+        # 标题可能已因换主体或年度失效。尤其当金额恰好等于新公司的代码时，
+        # 不得在去掉旧单位后又拿该数字作无单位的等值比较。
+        applicable = (
+            (*heading.units, heading.currency, "人民币" if heading.yuan else None)
+            if kind == "amount" else heading.ratios
+        )
+        dropped_unit = bool(unit_prefix and hints[kind] not in applicable)
+        asked = 前缀 + qualified
         answer = answer_question(asked, registry, source=source, ask_model=ask_model)
+        stated, unit_conflict, inherited_units = _apply_units(
+            stated, 找到[0], seg, qualified, heading, answer.metric_id or "",
+        )
+        unit_conflict = unit_conflict or dropped_unit
+        if dropped_unit:
+            没承.append(f"表头已失效或范围未确认，未沿用「{hints[kind]}」换算。")
+        承.extend("前文限定「" + unit + "」" for unit in inherited_units)
+        inherited = "、".join(承) + " 承自前一句" if 承 else None
+        if unit_prefix and hints[kind] not in inherited_units:
+            # 即使缺主体、未选中指标，问答题面也加了单位前缀。逐条证据要求说明每处改写。
+            note = f"前文的「{hints[kind]}」仅用于区分六位数与股票代码，未沿用该单位换算"
+            inherited = f"{inherited}。{note}" if inherited else note
         问过 += 1
 
+        if answer.refused and answer.refusal.get("source") == "answer:主体标注":
+            下一主体 = _Blocked("前一句的公司标注与登记主体无法核对，请重新写明公司")
+        elif answer.refused and 口径限定:
+            下一主体 = 下一期间 = _Blocked("前面的口径限定尚未确认，请同时写明主体和期间")
+        elif 期间限定:
+            # 一年中的季度只影响期间，下一句写明年度仍可以沿用同一家公司。
+            下一期间 = _Blocked("前文期间限定不能直接按本年或期末取数")
+        口径限定.clear()
+        期间限定.clear()
         ctx_entity, ctx_period = 下一主体, 下一期间
 
-        verdict, reason = _judge(
-            answer, stated, registry, seg, extra, own_entity=own_e
-        )
+        verdict, reason = _judge(answer, stated, registry, seg, extra, heading.currency, unit_conflict)
         reason = "".join(没承) + reason
         claims.append(
             Claim(
@@ -887,9 +1119,14 @@ _MARK = {
 }
 
 
-def render_report(report: VerifyReport, registry=None, flag_descriptions=None) -> str:
+def render_report(
+    report: VerifyReport, registry=None, flag_descriptions=None,
+    *, evidence_out: list[str | None] | None = None,
+) -> str:
     """一份核查报告 → 一页给人读的文本。**内容全部来自 `report`，不新增。**
 
+    本地工作台可传入空的 evidence_out，按声明顺序取得同一次渲染的原文。
+    没有证据页的声明占一个 None，防止后续条目与原文错位。
     每条可核声明后面挂的是 `render_answer()` 的**逐字输出**（`D-032`）：
     核查报告不另写一版证据页 —— 另写一版就是两套表达契约，而 `D-032` 只定义了一套。
     """
@@ -913,6 +1150,8 @@ def render_report(report: VerifyReport, registry=None, flag_descriptions=None) -
     for i, c in enumerate(report.claims, 1):
         L.append(_MARK[c.verdict] + " " + str(i) + ". " + c.text)
         L.extend(wrap(c.verdict.value, indent="     "))
+        if c.answer and str(c.answer.evidence.get("data_source")).startswith("fixture:"):
+            L.extend(wrap("合成样例，使用虚构公司与数值。", indent="     "))
         if c.inherited:
             L.extend(wrap("（" + c.inherited + "）", indent="     "))
         if c.reason:
@@ -930,9 +1169,9 @@ def render_report(report: VerifyReport, registry=None, flag_descriptions=None) -
     L.append("")
     L.extend(
         wrap(
-            "「核不了」与「不是可核声明」都是正当输出，不是失败。"
-            "本系统只覆盖人工逐字段核对过的公司与年度 —— 覆盖面窄是刻意的，"
-            "换来的是每一个能核的数都有人签过字。",
+            "「核不了」与「不是可核声明」均为正当输出。"
+            "数值以证据链中的原值比较。允许区间取声明末位的半个单位，包含两端。"
+            "标为合成样例的公司及数值仅用于演示。",
             indent="",
         )
     )
@@ -941,6 +1180,8 @@ def render_report(report: VerifyReport, registry=None, flag_descriptions=None) -
     # 证据页逐字挂在后面。**不另写一版**（`D-032`）。
     for i, c in enumerate(report.claims, 1):
         if c.answer is None:
+            if evidence_out is not None:
+                evidence_out.append(None)
             continue
         L.append("=" * 68)
         L.append("第 " + str(i) + " 条的证据链")
@@ -948,7 +1189,10 @@ def render_report(report: VerifyReport, registry=None, flag_descriptions=None) -
         defn = None
         if registry is not None:
             defn = registry.definitions.get(c.answer.metric_id)
-        L.append(render_answer(c.answer, defn, flag_descriptions))
+        page = render_answer(c.answer, defn, flag_descriptions)
+        L.append(page)
+        if evidence_out is not None:
+            evidence_out.append(page)
         L.append("")
 
     return "\n".join(L)

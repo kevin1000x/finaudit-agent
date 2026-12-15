@@ -216,7 +216,7 @@ def test_下载量低于门槛时仍然是红的(capsys):
     """`D-030` 判据 2 的正面：掉下去照样红。跳过机制没有把这条弄丢。"""
     _drain_skips()
     floor, _ = download_floor("akshare")
-    low = {"data": {"last_month": floor - 1}}
+    low = {"package": "akshare", "type": "recent_downloads", "data": {"last_month": floor - 1}}
     assert check_download_floor("akshare", fetch=lambda *a, **k: low) is False
     assert SKIPPED_CHECKS == [], "红不是跳过，不许进跳过清单"
     assert "低于门槛" in capsys.readouterr().out
@@ -227,7 +227,7 @@ def test_门槛之上时把下调理由打进输出(capsys):
     """一次「门槛被放低后通过」与一次「本来就够」在输出上必须可区分。"""
     _drain_skips()
     floor, _ = download_floor("akshare")
-    high = {"data": {"last_month": floor + 1}}
+    high = {"package": "akshare", "type": "recent_downloads", "data": {"last_month": floor + 1}}
     assert check_download_floor("akshare", fetch=lambda *a, **k: high) is True
     out = capsys.readouterr().out
     assert "门槛已下调至" in out

@@ -14,7 +14,7 @@ Author 是上传者自填的字符串，仿冒包可以照抄「Kirill Simonov�
 4. 读 `project_urls`，确认指向上游官方仓库
 5. 读 pypistats 近月下载量，作为「知名度与包名相符」的旁证
 
-退出码 0 = 全部通过；1 = 任一项不符（fail-closed，不打印警告后继续）。
+退出码 1 表示有失败。退出码 0 时还须看末行，区分「通过」与「未生效」（N-44）。
 
 用法：
     .venv/Scripts/python scripts/verify_deps.py
@@ -27,10 +27,12 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import sysconfig
 import tomllib
+import urllib.parse
 import urllib.request
 import zipfile
 from importlib.metadata import PackageNotFoundError, distribution, distributions
@@ -225,13 +227,30 @@ def pick_wheel(files: list[dict], interp_abi: str, platform_tokens: list[str]) -
 
 
 def wheel_record_hashes(blob: bytes) -> dict[str, str]:
-    zf = zipfile.ZipFile(io.BytesIO(blob))
-    hashes: dict[str, str] = {}
-    for entry in zf.namelist():
-        if entry.endswith(".dist-info/RECORD"):
-            for row in csv.reader(io.StringIO(zf.read(entry).decode())):
-                if len(row) >= 2 and row[1]:
-                    hashes[row[0].replace("\\", "/")] = row[1]
+    """先核对归档与 RECORD 的覆盖和字节，再将同一清单用于本机安装比对。"""
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        files = [f.filename for f in zf.infolist() if not f.is_dir()]
+        records = [f for f in files if f.endswith(".dist-info/RECORD")]
+        if len(records) != 1 or len(set(files)) != len(files):
+            raise ValueError("wheel 须有唯一的 RECORD 和文件路径")
+        record = records[0]
+        hashes = {}
+        for row in csv.reader(io.StringIO(zf.read(record).decode("utf-8")), strict=True):
+            if len(row) != 3 or row[0] in hashes:
+                raise ValueError("RECORD 行字段数不为三或文件路径重复")
+            hashes[row[0]] = row[1]
+
+        # RECORD 自身无哈希。PEP 427 的签名文件不参与哈希比对。
+        if hashes.pop(record, None) != "":
+            raise ValueError("RECORD 须列出自身并留空哈希")
+        required = set(files) - {record, record + ".jws", record + ".p7s"}
+        if required != hashes.keys():
+            raise ValueError(f"RECORD 与发布件文件清单不符：{sorted(required ^ hashes.keys())}")
+        for rel, want in hashes.items():
+            with zf.open(rel) as stream:
+                digest = hashlib.file_digest(stream, "sha256").digest()
+            if "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != want:
+                raise ValueError(f"归档字节与 RECORD 哈希不符：{rel}")
     return hashes
 
 
@@ -255,6 +274,29 @@ def local_platform_tokens() -> list[str]:
     return [tok for tok in raw.split("_") if tok and not tok.isdigit()]
 
 
+def matches_upstream(url: object, expected: str) -> bool:
+    """只认登记仓库及其站内页面。查询串、片段与其他站点中的仓库名称都不能证明身份。"""
+    if not isinstance(url, str) or any(c.isspace() or ord(c) < 32 for c in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host, owner, repo = expected.lower().split("/")
+    if parsed.scheme != "https" or parsed.netloc.lower() != host:
+        return False
+    path = [urllib.parse.unquote(part).lower() for part in parsed.path.split("/")]
+    return (
+        len(path) >= 3 and path[:2] == ["", owner] and path[2] in {repo, repo + ".git"}
+        and not any(part == ".." or "/" in part or "\\" in part for part in path)
+    )
+
+
+def _package_key(name: str) -> str:
+    """PyPI 按 PEP 503 规范化项目名称。"""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def check_package(name: str, interp_abi: str, platform_tokens: list[str]) -> bool:
     ok = True
     version = installed_version(name)
@@ -265,7 +307,15 @@ def check_package(name: str, interp_abi: str, platform_tokens: list[str]) -> boo
     print(f"== {name} {version}")
     meta = _get_json(f"https://pypi.org/pypi/{name}/{version}/json")
 
-    fields = license_fields(meta["info"])
+    info = meta.get("info") if isinstance(meta, dict) else None
+    if not (
+        isinstance(info, dict) and isinstance(info.get("name"), str)
+        and _package_key(info["name"]) == _package_key(name) and info.get("version") == version
+    ):
+        print(f"   [FAIL] PyPI 的项目名称或版本与 {name} {version} 不符")
+        return False
+
+    fields = license_fields(info)
     hit = license_denied(name, fields)
     if hit:
         print(f"   [FAIL] 许可证命中禁列（D-014）：{hit}")
@@ -279,13 +329,13 @@ def check_package(name: str, interp_abi: str, platform_tokens: list[str]) -> boo
     else:
         print(f"   [ OK ] 许可证     {fields[0]}")
 
-    urls = meta["info"].get("project_urls") or {}
+    urls = info.get("project_urls") or {}
     expected = EXPECTED_UPSTREAM.get(name.lower())
     if expected is None:
         print(f"   [FAIL] 未在 EXPECTED_UPSTREAM 登记上游仓库，新依赖须先登记")
         ok = False
-    elif not any(expected in str(v) for v in urls.values()):
-        print(f"   [FAIL] project_urls 未指向 {expected}：{urls}")
+    elif not isinstance(urls, dict) or not any(matches_upstream(v, expected) for v in urls.values()):
+        print(f"   [FAIL] {name} 的 project_urls 未指向 {expected}")
         ok = False
     else:
         print(f"   [ OK ] 上游仓库  {expected}")
@@ -307,32 +357,55 @@ def check_package(name: str, interp_abi: str, platform_tokens: list[str]) -> boo
     print(f"          sha256     {published}")
 
     dist = distribution(name)
-    local = {str(fp).replace("\\", "/"): fp for fp in (dist.files or [])}
-    compared = mismatch = 0
-    for rel, want in wheel_record_hashes(blob).items():
+    try:
+        local = {str(fp).replace("\\", "/"): fp for fp in (dist.files or [])}
+    except (OSError, ValueError, csv.Error) as exc:
+        print(f"   [FAIL] 无法读取安装清单（{type(exc).__name__}）")
+        return False
+    try:
+        expected_files = wheel_record_hashes(blob)
+    except (ValueError, csv.Error, zipfile.BadZipFile) as exc:
+        print(f"   [FAIL] 无法核验 wheel RECORD：{exc}")
+        return False
+
+    matched = 0
+    for rel, want in expected_files.items():
         fp = local.get(rel)
         if fp is None:
+            print(f"   [FAIL] 安装清单无同路径文件，无法核对：{rel}")
             continue
         try:
             data = dist.locate_file(fp).read_bytes()
-        except OSError:
+        except OSError as exc:
+            print(f"   [FAIL] 无法读取已装文件：{rel}（{type(exc).__name__}）")
             continue
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
-        compared += 1
         if "sha256=" + digest.decode() != want:
-            mismatch += 1
             print(f"   [FAIL] 已装文件与发布件不一致：{rel}")
-    if compared == 0:
-        print("   [FAIL] 没有任何已装文件可与 RECORD 比对")
-        ok = False
-    elif mismatch:
+        else:
+            matched += 1
+    if not expected_files or matched != len(expected_files):
+        print(f"   [FAIL] wheel RECORD 逐文件核验通过 {matched}/{len(expected_files)}")
         ok = False
     else:
-        print(f"   [ OK ] 已装文件   {compared} 个逐一比对 wheel RECORD，全部一致")
+        print(f"   [ OK ] 已装文件   {matched} 个逐一比对 wheel RECORD，全部一致")
 
     ok = check_download_floor(name) and ok
 
     return ok
+
+
+def _download_notice(name: str, monthly: int | None, floor: int) -> None:
+    """即使汇总退出码为 0，Actions 也应显示哪些下载量检查没有生效。"""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    # 注解只接受规范包名与本地格式化的整数，不向工作流命令拼接响应或异常文本。
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", name):
+        return
+    if monthly is None:
+        print(f"::warning title=下载量检查未生效::{name} 未取得有效近月下载量，无法确认是否达到 {floor:,}。")
+    else:
+        print(f"::error title=下载量低于门槛::{name} 近月下载量 {monthly:,}，门槛 {floor:,}。")
 
 
 def check_download_floor(name: str, fetch=None) -> bool:
@@ -344,10 +417,15 @@ def check_download_floor(name: str, fetch=None) -> bool:
     floor, lowered = download_floor(name)
     try:
         stats = fetch(f"https://pypistats.org/api/packages/{name.lower()}/recent", 30)
+        if stats["type"] != "recent_downloads" or _package_key(stats["package"]) != _package_key(name):
+            raise ValueError("下载统计与目标包或统计口径不符")
         monthly = stats["data"]["last_month"]
+        if type(monthly) is not int or monthly < 0:
+            raise ValueError("近月下载量须为非负整数")
     except Exception as exc:  # pypistats 会 429，取不到就如实说取不到
-        print(f"   [SKIP] 下载量取不到（{type(exc).__name__}），不据此放行也不据此拦截")
-        SKIPPED_CHECKS.append(f"{name}:下载量")
+        print(f"   [SKIP] {name} 下载量取不到（{type(exc).__name__}），不据此放行也不据此拦截")
+        SKIPPED_CHECKS.append(f"{_package_key(name)}:下载量")
+        _download_notice(name, None, floor)
         # 🔴 **下调声明在这条路径上也必须打。**
         #
         # 2026-08-28 实测撞到的：pypistats 一次 429，akshare 的下载量检查整个跳过，
@@ -363,7 +441,8 @@ def check_download_floor(name: str, fetch=None) -> bool:
         return True
 
     if monthly < floor:
-        print(f"   [FAIL] 近月下载量 {monthly:,} 低于门槛 {floor:,}")
+        _download_notice(name, monthly, floor)
+        print(f"   [FAIL] {name} 近月下载量 {monthly:,} 低于门槛 {floor:,}")
         return False
     print(f"   [ OK ] 近月下载   {monthly:,}")
     if lowered:
@@ -487,6 +566,7 @@ def scan_installed_licenses() -> bool:
 
 
 def main() -> int:
+    SKIPPED_CHECKS.clear()
     interp_abi = local_interp_abi()
     platform_tokens = local_platform_tokens()
     names = declared_package_names()

@@ -63,7 +63,7 @@ def test_映射表给出的层都在分层表里():
 def test_每一种失败都算得出层():
     """`FailureKind` 也是封闭枚举。加一种失败而忘了给它落点 ⇒ 这条红。"""
     kinds = list(FailureKind)
-    assert len(kinds) == 8, f"失败种类现在有 {len(kinds)} 种，本断言要跟着改"
+    assert len(kinds) == 11, f"失败种类现在有 {len(kinds)} 种，本断言要跟着改"
 
     class 假答案:
         refusal = {"code": "UNDEFINED_CONDITION_HIT"}

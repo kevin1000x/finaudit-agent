@@ -5,7 +5,7 @@ HTTP 那一层由部署方给 —— 理由见包的 docstring。
 
 ## 三条硬约束，逐条有测试守着
 
-1. **任何输入都不返回 5xx。** 这是 `D-022` 那条纪律延到 HTTP 边界：
+1. **任何输入都不返回 5xx。** 部署文件损坏导致注册表不可用时单独报服务故障。 这是 `D-022` 那条纪律延到 HTTP 边界：
    「每一步的失败都落成拒答，不抛异常」。一个 500 对用户来说是「它坏了」，
    而这个系统的正确行为是**说清为什么给不出答案**。
 2. **响应里的 `page` 逐字是 `render_answer()` 的输出。** 不另写一版渲染 ——
@@ -21,23 +21,28 @@ HTTP 那一层由部署方给 —— 理由见包的 docstring。
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import os
+import re
 import sys
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import parse_qs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT / "src") not in sys.path:  # pragma: no cover - 部署环境各不相同
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from agent.answer import FixtureSource, answer_question, render_answer  # noqa: E402
+from agent.answer import answer_question, render_answer  # noqa: E402
 from agent.verify import read_input, render_report  # noqa: E402
-from semantic_layer.__main__ import _flag_descriptions  # noqa: E402
+from semantic_layer.explain import render_explanation  # noqa: E402
 from semantic_layer.resolve import Registry  # noqa: E402
 
 from . import coverage as cov  # noqa: E402
 from . import model  # noqa: E402
+from ._body import read_json  # noqa: E402
 
 __all__ = [
     "MAX_QUESTION_BYTES",
@@ -150,7 +155,21 @@ MAX_VERIFY_BYTES = 8000
 @lru_cache(maxsize=1)
 def _registry():
     """口径注册表。**只读，可丢弃** —— 清掉重新从 `metrics/` 加载得到同一份。"""
-    return Registry.load(REPO_ROOT / "metrics")
+    return Registry.load_for_query(REPO_ROOT / "metrics")
+
+
+def _available_registry():
+    """服务自身的配置故障与用户输入分开处理，不能把坏注册表当成未定义的指标。"""
+    from yaml import YAMLError
+
+    try:
+        registry = _registry()
+    except (OSError, ValueError, YAMLError):
+        return None
+    return registry if registry.definitions else None
+
+
+_REGISTRY_DOWN = "指标定义暂不可用，请稍后重试。"
 
 
 @lru_cache(maxsize=1)
@@ -159,25 +178,24 @@ def _provider():
     return model.provider_from_env()
 
 
-@lru_cache(maxsize=1)
-def _aliases() -> tuple:
+def _aliases(registry: Registry | None = None) -> tuple:
     """给模型看的候选清单。
 
     🔴 **与 `parse_intent` 用来校验的是同一张表**（都来自 `_registry().by_alias`）。
     另抄一份给模型看，两份就会分叉，而那时模型会被要求去挑一条不存在的东西。
     """
-    return tuple(sorted(_registry().by_alias))
+    return tuple(sorted((registry or _registry()).by_alias))
 
 
-@lru_cache(maxsize=1)
-def _flags():
-    return _flag_descriptions(REPO_ROOT / "metrics")
+def _flags(registry: Registry | None = None):
+    """只从本次查询的注册表取释义，避免证据页与校验依据来自不同版本。"""
+    return (registry or _registry()).vocabulary.descriptions
 
 
-@lru_cache(maxsize=None)
-def _source(path_str: str):
-    """一份数据源。按路径缓存，**内容只读**。"""
-    return FixtureSource(Path(path_str))
+# 释义、别名和注册表共享一份快照，原有的清缓存入口也必须刷新同一份数据。
+_flags.cache_clear = _registry.cache_clear
+_aliases.cache_clear = _registry.cache_clear
+_source = cov.read_source
 
 
 class _NoRow:
@@ -188,8 +206,9 @@ class _NoRow:
     说的是「查过这几份，都没有这一行」—— 一句能被核对的实话。
     """
 
-    def __init__(self, sources, stock_code, fiscal_year):
+    def __init__(self, sources, stock_code, fiscal_year, *, conflict=False):
         self._sources = sources
+        self.conflict = conflict
         self.stock_code = None if stock_code is None else str(stock_code)
         self.fiscal_year = fiscal_year
         self.row: dict = {}
@@ -197,6 +216,9 @@ class _NoRow:
 
     @property
     def batch_id(self) -> str:
+        if self.conflict:
+            refs = "、".join(sorted(f"{s.fixture_id}@{s.sha256[:12]}" for s in self._sources))
+            return f"数据源冲突：{refs}，{self.stock_code}/{self.fiscal_year}"
         names = "、".join(s.fixture_id for s in self._sources) or "（一份都没有）"
         return (
             "查过的数据源：" + names
@@ -216,13 +238,11 @@ class _Sources:
     在**服务**里不成立 —— 每次请求只问一家公司一年，
     「哪一份有这一行」是确定的，不需要谁去挑。
 
-    这个类今天只带一份文件（真实抽取结果还没落盘，见 `N-61`），
-    但它必须现在就写对：`data/extracted/` 里放进第一个文件的那一刻，
-    「只允许一份」的写法会当场把服务弄坏，而那时没人会想到是这里。
+    同一主体和年度有重复记录时拒答，不让文件名顺序决定答案。
     """
 
     def __init__(self, paths):
-        self._sources = tuple(_source(str(p)) for p in paths)
+        self._sources = cov.sources(paths)
         self.stock_code = None
         self.fiscal_year = None
         self.row: dict = {}
@@ -236,6 +256,7 @@ class _Sources:
         natures: dict = {}
         冲突: set = set()
         for src in self._sources:
+            冲突.update(src.ambiguous_names)
             src_natures = getattr(src, "entity_natures", None) or {}
             for 名, 码 in (getattr(src, "entity_names", None) or {}).items():
                 if 名 in names and names[名] != 码:
@@ -277,26 +298,20 @@ class _Sources:
 
         ⇒ 都没有就返回一个**说清「查了哪几份、都没有」**的空位。
         """
-        for s in self._sources:
-            got = s.at(stock_code, fiscal_year)
-            if got.found:
-                return got
+        key = str(stock_code), int(fiscal_year)
+        matches = [s for s in self._sources if key in s.row_keys]
+        if len(matches) > 1:
+            return _NoRow(matches, stock_code, fiscal_year, conflict=True)
+        if matches:
+            return matches[0].at(*key)
         return _NoRow(self._sources, stock_code, fiscal_year)
 
     def by_field(self, path):  # pragma: no cover - 未定位时不会被取数
         return None
 
 
-def _paths() -> list:
-    files: list = []
-    for _, directory in cov.SOURCE_DIRS:
-        if directory.is_dir():
-            files.extend(sorted(directory.glob("*.yaml")))
-    return files
-
-
 def _pick_source():
-    paths = _paths()
+    paths = cov.source_paths()
     return _Sources(paths) if paths else None
 
 
@@ -322,26 +337,30 @@ def answer_endpoint(payload) -> tuple:
     if len(question.encode("utf-8", "surrogatepass")) > MAX_QUESTION_BYTES:
         return 400, {"detail": "question 太长（上限 " + str(MAX_QUESTION_BYTES) + " 字节）"}
 
+    registry = _available_registry()
+    if registry is None:
+        return 503, {"detail": _REGISTRY_DOWN}
+
     # `N-64`：模型接在这里，而不是接在 `agent/` 里。
     # `agent/intent.py` 只收一个 `(question) -> str` 的可调用对象，
     # **它不知道对面是什么**，也不 import 任何客户端 —— 这条边界是架构本身，
     # 不是风格偏好（`D-001` / `D-003`）。没配模型时 `asker is None`，整条路径离线跑完。
     provider = _provider()
-    asker = model.Asker(provider, _aliases()) if provider is not None else None
+    asker = model.Asker(provider, _aliases(registry)) if provider is not None else None
 
     answer = answer_question(
-        " ".join(question.split()), _registry(), source=_pick_source(), ask_model=asker
+        " ".join(question.split()), registry, source=_pick_source(), ask_model=asker
     )
-    defn = _registry().definitions.get(answer.metric_id) if answer.metric_id else None
+    defn = registry.definitions.get(answer.metric_id) if answer.metric_id else None
     body = {
         "answer": answer.to_dict(),
         # 逐字是 `render_answer()` 的输出。**不另写一版**（`D-032`）。
-        "page": render_answer(answer, defn, _flags()),
+        "page": render_answer(answer, defn, _flags(registry)),
     }
     # 拒答理由是「数据源里没这一行」时，补一句**覆盖面**的话 ——
     # 「我们没有这家公司」与「这家公司没有这个指标」是两件事（见 `coverage.why_not`）。
     refusal = answer.refusal or {}
-    if refusal.get("code") == "UNAVAILABLE":
+    if refusal.get("code") == "UNAVAILABLE" and refusal.get("source") == "answer:数据源":
         body["coverage_note"] = cov.why_not(answer.entity, answer.period)
     # 「配了模型、这次没接通」与「本来就没配模型」会给出**一模一样的拒答**，
     # 而那两件事对复核者不是一回事 —— 不说，同一个问题两次不同结果就无从解释。
@@ -372,41 +391,96 @@ def verify_endpoint(payload) -> tuple:
     与「字符串太长」两种。认不出指标、没有这家公司、核不了 —— 全是
     **200 + 一份说清为什么的核查报告**（`D-003`）。
     """
+    return _verify(payload)
+
+
+def _verify(payload, progress=None) -> tuple:
+    """本地演示和 /verify 共用整个核查过程。HTTP 层可按需订阅进度。"""
     if not isinstance(payload, dict):
         return 400, {"detail": "请求体要是一个 JSON 对象，且带一个 text 字段"}
     # `D-010` 边界补充：**只收一段话**。不收文件、不收结构化载荷、不落盘。
     # 多给的字段一律不看 —— 不解释、不报错，也不接。
     text = payload.get("text")
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str) or not text.replace("\ufeff", " ").strip():
         return 400, {"detail": "text 要是一个非空字符串"}
     # `surrogatepass` 的理由与 `answer_endpoint` 那一处逐字相同，不重复。
     if len(text.encode("utf-8", "surrogatepass")) > MAX_VERIFY_BYTES:
         return 400, {"detail": "text 太长（上限 " + str(MAX_VERIFY_BYTES) + " 字节）"}
 
+    registry = _available_registry()
+    if registry is None:
+        return 503, {"detail": _REGISTRY_DOWN}
+    if progress:
+        progress("输入已校验，正在核对口径与数据。")
+
     provider = _provider()
-    asker = model.Asker(provider, _aliases()) if provider is not None else None
+    asker = model.Asker(provider, _aliases(registry)) if provider is not None else None
 
     report = read_input(
-        " ".join(text.split()), _registry(), source=_pick_source(), ask_model=asker
+        text, registry, source=_pick_source(), ask_model=asker
     )
+    if progress:
+        progress(f"已按{report.read_as.value}处理，正在生成证据页。")
+    evidence = []
     body = {
         "report": report.to_dict(),
         # 逐字是 `render_report()` 的输出。**不另写一版**（`D-032`）。
-        "page": render_report(report, _registry(), _flags()),
+        "page": render_report(report, registry, _flags(registry), evidence_out=evidence),
     }
+    # 与原文中的声明顺序一一对应。未产生答案的条目保留 null 占位。
+    body["evidence"] = evidence
     # 与 `/answer` 同一条理由：「配了模型没接通」与「本来就没配模型」
     # 会给出一模一样的结果，而那两件事对复核者不是一回事。
     if asker is not None and asker.error:
         body["model_note"] = (
-            "配了指标归一模型，但这次没问上（" + str(asker.error) + "）。"
-            "上面的判定只用了别名表 —— 模型接通时，同一个说法可能能被认出来。"
+            "部分或全部指标归一请求未成功（" + str(asker.error) + "）。"
+            "各条实际采用的识别方式见对应证据页。"
         )
     return 200, body
 
 
+def _metric_entry(key, metric) -> dict:
+    return {"id": key, "name": metric.display_name, "version": metric.version,
+            "aliases": list(metric.aliases)}
+
+
+def _metric_catalog() -> list[dict]:
+    """列的是已登记口径。是否有足够的已核字段，仍需提交后经取数与执行闸门判断。"""
+    registry = _available_registry()
+    if registry is None:
+        return []
+    return [_metric_entry(key, metric) for key, metric in sorted(registry.definitions.items())]
+
+
+def _coverage_http(path: str) -> tuple:
+    """仅支持按登记 ID 查原文的 HTTP 服务声明此能力。旧挂载仍可提供原有清单。"""
+    query = parse_qs(path.partition("?")[2], keep_blank_values=True)
+    if "metric" not in query:
+        status, body = coverage_endpoint()
+        if status == 200 and body.get("metrics"):
+            body = dict(body, metric_details=True)
+        return status, body
+    names = query["metric"]
+    if len(query) != 1 or len(names) != 1 or not re.fullmatch(r"[a-z][a-z0-9_]{0,127}", names[0]):
+        return 400, {"detail": "请指定一个登记指标标识。"}
+    registry = _available_registry()
+    if registry is None:
+        return 503, {"detail": _REGISTRY_DOWN}
+    # 参数只能在同一份注册表中查找，不解析为路径或文件名。
+    key = names[0]
+    metric = registry.definitions.get(key)
+    if metric is None:
+        return 404, {"detail": "未找到该指标，请刷新覆盖清单。"}
+    page = render_explanation(metric, _flags(registry))
+    return 200, dict(_metric_entry(key, metric), page=page, page_sha256=hashlib.sha256(page.encode()).hexdigest())
+
+
 def coverage_endpoint() -> tuple:
     """`GET /coverage`。**先让人看清能问什么，再让他问。**"""
-    return 200, cov.summary()
+    body = dict(cov.summary(), metrics=_metric_catalog())
+    if not body["metrics"]:
+        body["notice"] += _REGISTRY_DOWN
+    return 200, body
 
 
 # --------------------------------------------------------------------------
@@ -424,6 +498,35 @@ def coverage_endpoint() -> tuple:
 # ⇒ 闸门加在 `agent.verify.MAX_CHECKABLE_CLAIMS` 上（现为 24），**不是**往这里加线程池 ——
 # 加线程池等于开始在这一层维护并发状态，而无状态是 `D-021` 豁免三的前提。
 
+_NDJSON = "application/x-ndjson"
+
+
+def _encode_json(value):
+    # 题面可能含孤立代理字符。仅把它们转义回 JSON，中文直接输出 UTF-8。
+    return json.dumps(value, ensure_ascii=False).encode("utf-8", "backslashreplace")
+
+
+def _stream_verify(payload, writer, send_headers, send_json):
+    """校验通过才开流。每条进度单独刷出，最后一行原样交付同一次核查的结果。"""
+    opened = False
+
+    def emit(event):
+        nonlocal opened
+        if not opened:
+            send_headers(200, _NDJSON)
+            opened = True
+        writer.write(_encode_json(event) + b"\n")
+        writer.flush()
+
+    try:
+        status, body = _verify(payload, lambda message: emit({"progress": message}))
+        if status == 200:
+            emit(body)
+        elif not opened:
+            send_json(status, body)
+    except (ConnectionError, TimeoutError):
+        return  # 浏览器已断开，停止当前请求，不重复核查或补发响应。
+
 
 def serve(host: str | None = None, port: int | None = None):  # pragma: no cover - 手工用
     """起服务。`python -m service.api` 就是它。
@@ -431,7 +534,6 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
     `host` / `port` 不给时从环境读（`HOST` / `PORT`）—— 缩到零的托管平台
     是靠 `$PORT` 告诉你监听哪里的。
     """
-    import json
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     host = host if host is not None else os.environ.get("HOST", "127.0.0.1")
@@ -448,16 +550,34 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
         )
 
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, status: int, body: dict):
-            # `surrogatepass` 同上：题面会原样回显进响应体，
-            # 这一处崩掉的后果最重 —— **连响应都发不出去**（客户端看到的是
-            # `RemoteDisconnected`，不是一个 4xx）。
-            raw = json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass")
+        timeout = 10
+
+        def _headers(self, status, mime, size=None):
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+            if status == 200 and self._route() == "/verify":
+                self.send_header("Vary", "Accept")
+            if size is not None:
+                self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.wfile.write(raw)
+
+        def _send(self, status: int, body: dict):
+            raw = _encode_json(body)
+            try:
+                self._headers(status, "application/json", len(raw))
+                self.wfile.write(raw)
+            except (ConnectionError, TimeoutError):
+                # 页面切换或输入变化会取消进行中的请求。
+                self.close_connection = True
+
+        def _route(self):
+            # 只认单独运行与挂载在 /audit 这两个入口，不按任意后缀分发。
+            return self.path.partition("?")[0].removesuffix("/").removeprefix("/audit")
+
+        def _not_found(self):
+            self._send(404, {"detail": "只有 GET /coverage、POST /verify 与 POST /answer"})
 
         def _ok(self) -> bool:
             """鉴权。**失败给 401，不给 200 + 拒答。**
@@ -473,29 +593,30 @@ def serve(host: str | None = None, port: int | None = None):  # pragma: no cover
         def do_GET(self):
             if not self._ok():
                 return
-            if self.path.rstrip("/").endswith("/coverage"):
-                self._send(*coverage_endpoint())
+            if self._route() == "/coverage":
+                self._send(*_coverage_http(self.path))
             else:
-                self._send(
-                    404,
-                    {"detail": "只有 GET /coverage、POST /verify 与 POST /answer"},
-                )
+                self._not_found()
 
         def do_POST(self):
             if not self._ok():
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
-            try:
-                payload = json.loads(raw.decode("utf-8")) if raw else None
-            except Exception:
-                self._send(400, {"detail": "请求体不是合法 JSON"})
-                return
-            # `D-041`：`/verify` 是那一个输入框；`/answer` 留着，评测臂打的是它。
-            if self.path.rstrip("/").endswith("/verify"):
-                self._send(*verify_endpoint(payload))
+            route = self._route()
+            if route == "/verify":
+                endpoint, limit = verify_endpoint, MAX_VERIFY_BYTES
+            elif route == "/answer":
+                endpoint, limit = answer_endpoint, MAX_QUESTION_BYTES
             else:
-                self._send(*answer_endpoint(payload))
+                return self._not_found()
+
+            status, payload = read_json(self.headers, self.rfile, limit)
+            if status != 200:
+                return self._send(status, payload)
+            # 仅单独、显式请求 NDJSON 时开流。通配符、多值或旧客户端仍收 JSON。
+            accept = self.headers.get_all("Accept", [])
+            if route == "/verify" and len(accept) == 1 and accept[0].strip(" \t").lower() == _NDJSON:
+                return _stream_verify(payload, self.wfile, self._headers, self._send)
+            self._send(*endpoint(payload))
 
         def log_message(self, *args):
             # 不打访问日志。**问题字符串是用户输入**，打进日志就等于开始留存它，

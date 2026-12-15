@@ -22,6 +22,7 @@ import json
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 
 import yaml
@@ -45,11 +46,9 @@ EXECUTABLE_IN_PHASE_1 = {"C2"}
 EXECUTABLE_IN_PHASE_2 = {"C1", "C2", "C3"}
 
 # `EVAL_CASES` §5 的归因分层。不允许「未知」。
-# 🔴 **2026-09-05 起是五层，且判分函数不再自己写层名**（`D-035` / `02-02` T1）：
-#    层由 `eval/attribution.py` 从**机读状态**算出来 —— `RefusalCode` 封闭枚举、
-#    `Answer.gate` 三态、`metric_id` / `metric_version`，一概不碰 `detail` 的措辞（§5.3）。
-#    判分函数只报「这次为什么判失败」（`FailureKind`），它不知道层。
+# 判分函数只报 FailureKind，统一由 attribute() 从机读状态归因（§5.3）。
 from .attribution import LAYERS, FailureKind, attribute, reachable_layers  # noqa: E402
+from .freeze import is_verify_suite  # noqa: E402
 
 PASS, FAIL, NOT_RUN, VOIDED = "PASS", "FAIL", "NOT_RUN", "VOIDED"
 
@@ -61,6 +60,9 @@ _EXPECTED: dict = {}
 MAX_VOID_RATIO = 0.10
 # §7 Phase 1 门第 2 条：C2 存活题数低于此值时，拒答准确率门不成立
 MIN_C2_SURVIVORS = 3
+
+# 同时限制十进制输入长度和指数，避免因极端指数展开而分配无界的中间结果。
+_MAX_DECIMAL_SIZE = 4096
 
 
 # --------------------------------------------------------------------------
@@ -103,11 +105,12 @@ def verify_freeze(suite_dir: Path) -> tuple[bool, list[str]]:
         if got != want:
             problems.append(f"哈希不符：{rel}\n    清单 {want}\n    实际 {got}")
 
-    # 反向检查：目录里多出清单未收录的题面，同样是冻结集被动过
-    for path in sorted((suite_dir / "cases").glob("*.yaml")):
-        rel = path.relative_to(suite_dir).as_posix()
-        if rel not in listed:
-            problems.append(f"题面未被冻结清单收录：{rel}")
+    # 与 freeze() 的范围一致。运行器按目录发现的夹具也必须经过哈希校验。
+    for directory, label in (("cases", "题面"), ("fixtures", "夹具")):
+        for path in sorted((suite_dir / directory).glob("*.yaml")):
+            rel = path.relative_to(suite_dir).as_posix()
+            if rel not in listed:
+                problems.append(f"{label}未被冻结清单收录：{rel}")
 
     return (not problems), problems
 
@@ -160,10 +163,14 @@ def judge_refusal_case(case: dict, outcome, refusal_cls) -> CaseResult:
     ⚠️ **本函数不写层名。** 它报 `FailureKind`，层由 `attribution.attribute()` 算。
     """
     cid, cat = case["id"], case["category"]
-    want_code = case.get("judging", {}).get("refusal_code") or case.get("expected", {}).get(
-        "refusal_code"
-    )
+    want_code = (case.get("judging") or {}).get("refusal_code") or (
+        case.get("expected") or {}
+    ).get("refusal_code")
+    if cat == "C2" and not want_code:
+        return _fail(cid, cat, "题面缺少期望拒答码", FailureKind.WRONG_REFUSAL_CODE)
 
+    if outcome is None:
+        return _fail(cid, cat, "拒答码缺失或无效", FailureKind.WRONG_REFUSAL_CODE)
     if not isinstance(outcome, refusal_cls):
         return _fail(
             cid, cat,
@@ -182,6 +189,34 @@ def judge_refusal_case(case: dict, outcome, refusal_cls) -> CaseResult:
     return CaseResult(cid, cat, PASS, f"正确拒答，理由码 {got_code}")
 
 
+def _check_answer_fields(case: dict, answer) -> CaseResult | None:
+    """检查题面明示的其他约束。待比较时再判定的标记不算已触发。"""
+    exp = case.get("expected") or {}
+    cid, cat = case["id"], case["category"]
+    for key, kind in (("entity", FailureKind.WRONG_ENTITY), ("period", FailureKind.WRONG_PERIOD)):
+        want = exp.get(key)
+        got = getattr(answer, key, None)
+        if want is not None and str(got) != str(want):
+            return _fail(cid, cat, f"{key} 不符：期望 {want}，实际 {got}", kind)
+
+    flag = exp.get("required_flag")
+    if flag is not None:
+        active = getattr(answer, "flags", None)
+        if not isinstance(active, (list, tuple, set, frozenset)) or flag not in active:
+            return _fail(cid, cat, f"未触发题面要求的标记 {flag}", FailureKind.MISSING_FLAG)
+    return None
+
+
+def _bounded_decimal(value) -> Decimal:
+    text = str(value)
+    if len(text) > _MAX_DECIMAL_SIZE:
+        raise ValueError
+    number = Decimal(text)
+    if not number.is_finite() or abs(number.as_tuple().exponent) > _MAX_DECIMAL_SIZE:
+        raise ValueError
+    return number
+
+
 def judge_answer_case(case: dict, answer) -> "CaseResult":
     """数值题的判定。**容差由题面自己声明**，不是运行器发明的。
 
@@ -189,19 +224,25 @@ def judge_answer_case(case: dict, answer) -> "CaseResult":
     （`EVAL_CASES` §3.1 的 schema）。运行器**不许**自己挑一个容差 ——
     那等于事后为难看的结果放宽标准。
     """
-    from decimal import Decimal
-
     cid, cat = case["id"], case["category"]
     exp = case.get("expected") or {}
     want = exp.get("value")
 
     if answer.refused:
+        from semantic_layer.resolve import Refusal
+
+        refusal = _as_refusal(answer, Refusal)
+        if not isinstance(refusal, Refusal):
+            return _fail(cid, cat, "拒答码无效或同时给了数值", FailureKind.WRONG_REFUSAL_CODE)
+        allowed = (case.get("judging") or {}).get("accept_refusal_with_code")
+        if refusal.code.name == allowed:
+            return CaseResult(cid, cat, PASS, f"题面允许按 {allowed} 拒答")
         # 🔴 层由**拒答码**决定，不再一律记口径层（`D-035` ③）：
         #    `INTENT_INCOMPLETE` 是意图层 —— 题面缺主体 / 多期间，
         #    与口径无关，闸门之后一步都没走。
         return _fail(
             cid, cat,
-            f"期望数值 {want}，实际拒答（{answer.refusal['code']}）：{answer.refusal['detail'][:80]}",
+            f"期望数值 {want}，实际拒答（{refusal.code.name}）：{refusal.detail[:80]}",
             FailureKind.REFUSED_BUT_SHOULD_ANSWER, answer,
         )
     if answer.value is None:
@@ -217,12 +258,27 @@ def judge_answer_case(case: dict, answer) -> "CaseResult":
             FailureKind.EXPECTED_NON_SCALAR,
         )
 
-    tol = exp.get("tolerance") or {}
-    abs_tol = Decimal(str(tol.get("abs", 0)))
-    rel_tol = Decimal(str(tol.get("rel", 0)))
-    got, target = Decimal(str(answer.value)), Decimal(str(want))
-    diff = abs(got - target)
-    ok = diff <= abs_tol or (target != 0 and diff / abs(target) <= rel_tol)
+    # Decimal 接受 NaN、Infinity，比较或算术时才可能报错。单题无效不能中断整批。
+    tol = exp.get("tolerance", {})
+    try:
+        if not isinstance(tol, dict):
+            raise ValueError
+        abs_tol = _bounded_decimal(tol.get("abs", 0))
+        rel_tol = _bounded_decimal(tol.get("rel", 0))
+        got, target = _bounded_decimal(answer.value), _bounded_decimal(want)
+        if abs_tol < 0 or rel_tol < 0:
+            raise ValueError
+        # 对齐指数最多补 2N 位，原数最多 N 位，再留一位进位。相对误差用乘法
+        # 交叉比较，避免除法舍入把刚超出容差的值判成相等。
+        with localcontext(prec=3 * _MAX_DECIMAL_SIZE + 1) as ctx:
+            ctx.traps[Inexact] = True
+            diff = abs(got - target)
+            ok = diff <= abs_tol or diff <= abs(target) * rel_tol
+    except (DecimalException, ValueError):
+        return _fail(
+            cid, cat, f"数值校验失败，数值须有限，容差须非负，长度和指数绝对值上限为 {_MAX_DECIMAL_SIZE}",
+            FailureKind.VALUE_OUT_OF_TOLERANCE,
+        )
     if not ok:
         return _fail(
             cid, cat,
@@ -244,6 +300,9 @@ def judge_answer_case(case: dict, answer) -> "CaseResult":
             f"口径版本不符：用的是 {answer.metric_version}，应为 {want_version}",
             FailureKind.WRONG_VERSION,
         )
+    mismatch = _check_answer_fields(case, answer)
+    if mismatch is not None:
+        return mismatch
     return CaseResult(cid, cat, PASS, f"数值 {got} 在容差内，口径与版本均相符")
 
 
@@ -252,6 +311,10 @@ def load_cases(suite_dir: Path) -> list[dict]:
     for path in sorted((suite_dir / "cases").glob("*.yaml")):
         cases.append(yaml.safe_load(path.read_text(encoding="utf-8")))
     return cases
+
+
+class _WrongSuite(ValueError):
+    """核查题与问答题使用不同判分器。"""
 
 
 def run_suite(
@@ -277,8 +340,10 @@ def run_suite(
     from agent.answer import FixtureSource
     from semantic_layer.resolve import Refusal, Registry
 
-    registry = Registry.load(REPO_ROOT / "metrics")
     cases = load_cases(suite_dir)
+    if is_verify_suite(cases):
+        raise _WrongSuite("套件包含核查题，不能与问答题混跑。请用 python -m eval.verify_run 评测纯核查套件。")
+    registry = Registry.load(REPO_ROOT / "metrics")
     # 夹具按目录发现，**不硬编码文件名** —— 写死 `synthetic-01.yaml` 会让
     # 任何别的套件（含 `eval/testdata/sample-suite`）静默拿不到数据源，
     # 于是每道题都以 `UNAVAILABLE` 拒答：**红是红了，红的原因却不是它要测的那件事。**
@@ -394,16 +459,18 @@ def _hint_comparison(cases: list, results: list) -> list:
 def _as_refusal(answer, refusal_cls):
     """把 `Answer` 折成 `judge_refusal_case` 认得的形状。
 
-    没拒答时返回 `answer` 本身 —— 那条判定分支要的正是「不是 Refusal」。
+    没拒答或同时给出数值时返回 `answer` 本身。无效拒答码返回 None。
     """
-    if not answer.refused:
+    if not answer.refused or answer.value is not None:
         return answer
     from semantic_layer.resolve import RefusalCode
 
+    payload = answer.refusal
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if not isinstance(code, str) or code not in RefusalCode.__members__:
+        return None
     return refusal_cls(
-        RefusalCode[answer.refusal["code"]],
-        answer.refusal["detail"],
-        metric_id=answer.refusal.get("metric_id"),
+        RefusalCode[code], str(payload.get("detail") or ""), metric_id=payload.get("metric_id")
     )
 
 
@@ -488,7 +555,7 @@ def _summarize(
         "metrics": {
             "口径正确率": _rate(*_definition_hits(answers, results)),
             "拒答准确率": c2_gate["accuracy"],
-            "答案正确率": _rate(*_value_hits(results)),
+            "答案正确率": _rate(*_value_hits(results, answers)),
             "证据链完整率": _evidence_metric(evidence_gap_by_case, evidence_notes),
             # ⚠️ 这一格**不由本运行器产出**，也不许在这里硬写一个数 ——
             #    H2 是人做的实验，数在 `docs/agent/VERIFICATION.md` §F，
@@ -558,7 +625,7 @@ def _definition_hits(answers: dict | None, results: list) -> tuple:
     return hit, total
 
 
-def _value_hits(results: list) -> tuple:
+def _value_hits(results: list, answers: dict | None) -> tuple:
     """答案正确率 = 数值在容差内匹配标准答案的占比。
 
     分母是**声明了 `expected.value` 的已计分题** —— 拒答题不在其中。
@@ -569,7 +636,8 @@ def _value_hits(results: list) -> tuple:
         if want.get("value") is None or r.status not in (PASS, FAIL):
             continue
         total += 1
-        hit += r.status == PASS
+        # 有些数值题允许特定拒答码通过，但合规拒答没有算出一个匹配的数。
+        hit += r.status == PASS and not getattr((answers or {}).get(r.case_id), "refused", False)
     return hit, total
 
 
@@ -725,7 +793,11 @@ def main(argv=None) -> int:
             print(f"  - {p}", file=sys.stderr)
         return 1
 
-    report = run_suite(suite_dir, args.category)
+    try:
+        report = run_suite(suite_dir, args.category)
+    except _WrongSuite as exc:
+        print(exc, file=sys.stderr)
+        return 2
     print(render(report))
 
     out_dir = Path(args.report) if args.report else (EVAL_ROOT / "runs")

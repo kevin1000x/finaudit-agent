@@ -73,6 +73,8 @@ class Refusal:
     # 只说「证据不足」不合格——复核者据此无从判断该去修哪一处。
     # 形如 `cninfo:hisAnnouncement/query` 或 `reconcile:balance_sheet_identity`。
     source: str | None = None
+    # 只在进程内传递实际缺失的操作数。序列化仍沿用 AC-02 固定键集。
+    missing_field: str | None = None
 
     def to_dict(self) -> dict:
         """AC-02 的交付形式：键名固定、可直接 json.dumps。"""
@@ -90,6 +92,10 @@ class Refusal:
 # --------------------------------------------------------------------------
 # 名称解析
 # --------------------------------------------------------------------------
+
+
+class _AliasConflict(ValueError):
+    """别名或指标名冲突与词表文件故障需要给出不同的拒答原因。"""
 
 
 @dataclass
@@ -117,10 +123,12 @@ class Registry:
         by_alias: dict[str, str] = {}
         for path in iter_definition_paths(metrics_dir):
             defn = load_definition(path)
+            if defn.metric_id is not None and not isinstance(defn.metric_id, str):
+                raise ValueError(f"{path}：定义的 metric_id 必须是文本")
             if not defn.metric_id:
                 continue
             if defn.metric_id in definitions:
-                raise ValueError(
+                raise _AliasConflict(
                     f"metric_id 重复：{defn.metric_id!r} 同时出现在 "
                     f"{definitions[defn.metric_id].path} 与 {path}"
                 )
@@ -132,7 +140,7 @@ class Registry:
             for alias in [n for n in names if n]:
                 alias = str(alias)
                 if alias in by_alias and by_alias[alias] != defn.metric_id:
-                    raise ValueError(
+                    raise _AliasConflict(
                         f"别名冲突：{alias!r} 同时指向 {by_alias[alias]!r} 与 {defn.metric_id!r}"
                     )
                 by_alias[alias] = defn.metric_id
@@ -159,6 +167,16 @@ class Registry:
             basis_choice=basis,
         )
 
+    @classmethod
+    def load_for_query(cls, metrics_dir: Path | str = "metrics") -> "Registry":
+        """离线检查残缺定义可以没有词表，正式查询必须有可用的受控词表。"""
+        registry = cls.load(metrics_dir)
+        if not registry.vocabulary.flags:
+            raise ValueError(f"{Path(metrics_dir) / '_flags.yaml'}：缺少受控词表")
+        if not registry.definitions:
+            raise ValueError(f"{metrics_dir}：没有可查询的指标定义")
+        return registry
+
     def resolve(self, name: str) -> MetricDefinition | Refusal:
         """精确 metric_id → 别名 → 拒答。命中后先校验合规，不合规不许被消费。"""
         metric_id = self.by_alias.get(str(name).strip())
@@ -182,9 +200,11 @@ class Registry:
 
 def resolve_metric(name: str, metrics_dir: Path | str = "metrics") -> MetricDefinition | Refusal:
     try:
-        registry = Registry.load(metrics_dir)
-    except ValueError as exc:
+        registry = Registry.load_for_query(metrics_dir)
+    except _AliasConflict as exc:
         return Refusal(RefusalCode.ALIAS_AMBIGUOUS, str(exc))
+    except (OSError, ValueError) as exc:
+        return Refusal(RefusalCode.UNAVAILABLE, f"词表或定义目录不可用：{exc}")
     return registry.resolve(name)
 
 
@@ -286,6 +306,8 @@ def active_flags(defn: MetricDefinition, row: dict) -> set | Refusal:
                 RefusalCode.UNEVALUABLE_CONDITION,
                 f"标记 {flag.name!r} 的触发条件求值失败：{flag.trigger!r}：{exc}",
                 metric_id=defn.metric_id,
+                source=f"flags.{flag.name}",
+                missing_field=exc.path if isinstance(exc, dsl.MissingOperandError) else None,
             )
     return active
 

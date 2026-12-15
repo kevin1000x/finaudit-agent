@@ -1,4 +1,4 @@
-"""按冻结套件运行**核查层**评测（`frozen-03`，`D-041` §5）。
+"""按冻结套件运行**核查层**评测（`frozen-04`，`D-041` §5 / `D-045`）。
 
 ## 为什么它单独一个文件，而不是并进 `eval/run.py`
 
@@ -17,12 +17,12 @@
 - `N-78`：评测臂不传 `ask_model`，于是 `frozen-01` 的分数是「关掉说法归一之后」的分数。
 
 ⇒ 本运行器**走 `service.api` 那一套数据源与模型装配**，不自己造一份，
-并把「这一跑到底接没接上模型」写进报告（`model_wired`）。
-没接上就明说，**不把一次离线跑的分数报成线上的分数**。
+逐题记录是否尝试调用归一模型及归一错误。`model_wired` 只在尝试过且全程无归一错误时成立，
+不保证返回的候选被别名表采纳。部分失败时请一并查看 `model_note`。
 
 用法：
-    python -m eval.verify_run --suite frozen-03
-    python -m eval.verify_run --suite frozen-03 --report eval/runs/
+    python -m eval.verify_run --suite frozen-04
+    python -m eval.verify_run --suite frozen-04 --report eval/runs/
 """
 
 from __future__ import annotations
@@ -40,8 +40,8 @@ REPO_ROOT = EVAL_ROOT.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from eval.freeze import _check_closed_verdicts  # noqa: E402
-from eval.run import MAX_VOID_RATIO, verify_freeze  # noqa: E402
+from eval.freeze import _check_closed_verdicts, _pregate_verify_case, is_verify_suite  # noqa: E402
+from eval.run import MAX_VOID_RATIO, _as_refusal, verify_freeze  # noqa: E402
 
 __all__ = [
     "judge_case",
@@ -157,8 +157,16 @@ def judge_case(case: dict, report) -> dict:
                         f"「{got.inherited}」"
                     )
 
-    # 读成提问时，题面可以声明这一问该不该被拒答。
-    if 要的 == "QUESTION" and "refused" in expected and report.answer is not None:
+    if report.answer is not None and report.answer.refused:
+        from semantic_layer.resolve import Refusal
+
+        if not isinstance(_as_refusal(report.answer, Refusal), Refusal):
+            问题.append("拒答码无效或拒答同时给出了数值")
+
+    # 拒答也要交付答案对象。缺失时不能跳过所有答案判据而通过。
+    if 要的 == "QUESTION" and report.answer is None:
+        问题.append("提问缺少答案（拒答也应附理由）")
+    elif 要的 == "QUESTION" and "refused" in expected:
         if bool(report.answer.refused) != bool(expected["refused"]):
             问题.append(
                 f"拒答与否：要 refused={expected['refused']}，"
@@ -194,37 +202,85 @@ def judge_case(case: dict, report) -> dict:
     }
 
 
+class _InvalidSuite(ValueError):
+    """这套题不能交给核查入口。"""
+
+
+def _load_verify_cases(suite_dir: Path) -> tuple[list[dict], list[dict]]:
+    """先读完并校验整套题，避免前几题已发给模型，后面才发现混入问答题。"""
+    from service.api import MAX_VERIFY_BYTES
+
+    cases = []
+    voided = []
+    seen = set()
+    for path in sorted((suite_dir / "cases").glob("*.yaml")):
+        try:
+            case = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (UnicodeError, yaml.YAMLError):
+            raise _InvalidSuite(f"{path.name} 无法解析为 UTF-8 YAML") from None
+        if not isinstance(case, dict) or not is_verify_suite([case]):
+            raise _InvalidSuite(f"{path.name} 非 V 类核查题，问答题请用 eval.run")
+        cid = case.get("id")
+        if not isinstance(cid, str) or not cid.strip() or cid in seen:
+            raise _InvalidSuite(f"{path.name} 的 id 缺失、无效或重复")
+        seen.add(cid)
+        # §2.2 构造错误作废：移出分母，必须单独列出（D-012 修订二）。
+        if reason := str(case.get("voided", "")).strip():
+            voided.append({"id": cid, "reason": reason})
+            continue
+        text = case.get("conclusion")
+        if not isinstance(text, str) or not text.strip():
+            raise _InvalidSuite(f"{path.name} 的 conclusion 必须是非空字符串")
+        if len(text.encode("utf-8", "surrogatepass")) > MAX_VERIFY_BYTES:
+            raise _InvalidSuite(f"{path.name} 的 conclusion 超出核查上限 {MAX_VERIFY_BYTES} 字节")
+        if not isinstance(case.get("expected"), dict):
+            raise _InvalidSuite(f"{path.name} 的 expected 必须是映射")
+        problems = _pregate_verify_case(path, case, freezing=False)
+        if problems:
+            raise _InvalidSuite("、".join(problems))
+        cases.append(case)
+    if not cases and not voided:
+        raise _InvalidSuite("套件中没有核查题")
+    return cases, voided
+
+
 def run_suite(suite_dir: Path) -> dict:
     """跑一整套。**数据源与模型装配走 `service.api`，不自己造一份。**"""
     from agent.verify import read_input
-    from service import api
+    from service import api, model
 
+    cases, voided = _load_verify_cases(suite_dir)
     registry = api._registry()
     source = api._pick_source()
     provider = api._provider()
-    asker = None
-    if provider is not None:
-        from service import model
-
-        asker = model.Asker(provider, api._aliases())
 
     results: list = []
-    voided: list = []
-    for path in sorted((suite_dir / "cases").glob("*.yaml")):
-        case = yaml.safe_load(path.read_text(encoding="utf-8"))
-        # §2.2 构造错误作废：移出分母，**但必须单独列出，不静默消失**。
-        # 与 `run.py` 同一个键名、同一条纪律（`D-012` 修订二）。
-        if str(case.get("voided", "")).strip():
-            voided.append({"id": case.get("id"), "reason": str(case["voided"]).strip()})
-            continue
+    for case in cases:
+        # 一题对应一次 /verify。错误和超时预算只在同一道题的声明之间共享。
+        # 换行是声明边界，交给 read_input 处理，不能按判分用的规则抹平。
+        asker = model.Asker(provider, api._aliases()) if provider is not None else None
         report = read_input(
-            _normalize(case.get("conclusion")),
+            case["conclusion"],
             registry,
             source=source,
             ask_model=asker,
         )
-        results.append(judge_case(case, report))
+        result = judge_case(case, report)
+        result["model_consulted"] = asker is not None and asker.consulted
+        result["model_note"] = asker.error if asker is not None else None
+        results.append(result)
 
+    consulted = sum(r["model_consulted"] for r in results)
+    errors = [r for r in results if r["model_note"] is not None]
+    note = None
+    if errors:
+        attempts = f"{consulted} 题尝试调用模型" if consulted else "本轮未调用模型"
+        note = (
+            f"{attempts}，{len(errors)} 题出现归一错误。"
+            f"首个错误来自 {errors[0]['id']}，{errors[0]['model_note']}"
+        )
+    elif provider is not None and not consulted:
+        note = "已配置模型，本轮未调用"
     passed = sum(1 for r in results if r["passed"])
     authored = len(results) + len(voided)
     void_ratio = (len(voided) / authored) if authored else 0.0
@@ -239,8 +295,8 @@ def run_suite(suite_dir: Path) -> dict:
         "voided_cases": voided,
         # 🔴 `N-78` 的直接产物：这一跑到底接没接上模型，写在报告里。
         # 接不上不是错误，**把接不上的分数报成线上的分数才是**。
-        "model_wired": asker is not None and not asker.error,
-        "model_note": None if asker is None else (str(asker.error) or None),
+        "model_wired": consulted > 0 and not errors,
+        "model_note": note,
         "counts": {
             "authored": authored,
             "voided": len(voided),
@@ -253,12 +309,13 @@ def run_suite(suite_dir: Path) -> dict:
 
 
 def render(report: dict) -> str:
+    note = report.get("model_note")
+    if not report["model_wired"] and not note:
+        note = "本轮未配置模型，分数仅代表离线核查"
     L = [
         f"核查层评测 —— {report['suite']} @ {report['run_at']}",
         "",
-        f"接上模型：{'是' if report['model_wired'] else '否'}"
-        + (f"（{report['model_note']}）" if report.get("model_note") else "")
-        + "　—— 没接上时，下面的分数是「关掉说法归一之后」的分数，不是线上的分数",
+        "模型归一情况　" + (note or "已调用，全程无归一错误"),
         "",
         f"共出题 {report['counts']['authored']} 题（作废 {report['counts']['voided']}）："
         f"计分 {report['counts']['total']}，"
@@ -286,7 +343,7 @@ def render(report: dict) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="eval.verify_run", description="按冻结套件运行核查层评测")
-    ap.add_argument("--suite", required=True, help="套件目录名，如 frozen-03")
+    ap.add_argument("--suite", required=True, help="核查套件目录名，如 frozen-04")
     ap.add_argument("--report", default=None, help="报告输出目录，默认 eval/runs/")
     args = ap.parse_args(argv)
 
@@ -321,7 +378,11 @@ def main(argv=None) -> int:
         print(f"\n详见 {suite_dir / VOIDED_FILENAME} 与 {suite_dir / 'FREEZE.md'}")
         return EXIT_SUITE_VOIDED
 
-    report = run_suite(suite_dir)
+    try:
+        report = run_suite(suite_dir)
+    except _InvalidSuite as exc:
+        print(f"拒绝运行核查评测，{exc}", file=sys.stderr)
+        return 1
     print(render(report))
 
     out_dir = Path(args.report) if args.report else (EVAL_ROOT / "runs")

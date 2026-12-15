@@ -36,12 +36,116 @@ from dataclasses import dataclass, field
 
 from semantic_layer.resolve import Refusal, RefusalCode, Registry
 
-__all__ = ["Intent", "parse_intent"]
+from .periods import _PERIOD, sub_annual_period
+from .qualifiers import denominator_conflict, is_display_note, period_marker, separate_scope
+from .quantities import (
+    AMOUNT_METRICS, HEADING_UNIT, amount_labels, currency_heading, currency_prefix, declares_yuan, foreign_currency,
+    parenthetical_unit, ratio_heading, ratio_labels, ratio_prefix,
+)
+
+__all__ = ["Intent", "parse_intent", "entity_codes", "explicit_entities", "sub_annual_period"]
 
 #: 六位股票代码。四位的年份不会误命中。
 _ENTITY = re.compile(r"(?<!\d)(\d{6})(?!\d)")
-#: 报告期。**只认带「年」的**：光一个四位数可能是金额、条号或准则版本。
-_PERIOD = re.compile(r"((?:19|20)\d{2})\s*年")
+# 交易所缩写必须是独立代码的一部分，不能把 CASH.600519 中的 SH 当成沪市。
+_DOTTED_CODE = re.compile(r"(?<![a-zａ-ｚ\d_])(?:SH|SZ|BJ)\.\d{6}(?![a-zａ-ｚ\d_])", re.I)
+# 在问答和声明的数字遮罩中共用。保留匹配的原始位置，避免挖掉数字后偏移。
+_QUANTITY = re.compile(r"\s*" + HEADING_UNIT, re.IGNORECASE)
+
+
+_CONNECTORS = " \t为是约达:：=正负+-−－"
+_VALUE_SUFFIX = re.compile(r"\s*(?:左右|附近|上下|以[上下内外]|吗|整)")
+_VALUE_NOTE = re.compile(r"\s*[（(]([^（）()]+)[）)]")
+_VALUE_END = re.compile(r"\s*(?:[.．。！？?!]\s*)?$")
+
+
+def _ends_quantity(text: str, end: int) -> bool:
+    """仅越过完整的数值说明。公司括注、交易所后缀或后置年度仍可标明代码。"""
+    while True:
+        if suffix := _VALUE_SUFFIX.match(text, end):
+            end = suffix.end()
+        elif note := _VALUE_NOTE.match(text, end):
+            parts = re.split(r"[,，、]", "".join(note[1].split()))
+            if any(part in {"公司", "本公司", "该公司"} or not (
+                is_display_note(part) or currency_heading(part) or ratio_heading(part)
+            ) for part in parts):
+                return False
+            end = note.end()
+        else:
+            break
+    return bool(_VALUE_END.match(text, end))
+
+
+def _before_number(text: str, registry) -> tuple[str | None, bool]:
+    """数值前的登记指标及其直接标注。只跨过量词和连接词，不跳过公司名、代码或期间。"""
+    before = text.rstrip(_CONNECTORS).removesuffix("达到").rstrip(_CONNECTORS)
+    for alias, key in registry.by_alias.items():
+        _, name, gap = before.rpartition(alias)
+        if not name:
+            continue
+        if not gap:
+            return key, False
+        label = gap.lstrip(_CONNECTORS)
+        if label.startswith(("（", "(", "单位", "金额单位", "比例单位", "币种")) and (
+            currency_heading(label) or ratio_heading(label)
+        ):
+            return key, True
+    return None, False
+
+
+def _column_kind(metric: str | None) -> str | None:
+    if not metric or metric.endswith("_turnover_days"):
+        return None
+    return "amount" if metric in AMOUNT_METRICS else "ratio"
+
+
+def quantity_tail(text: str, registry) -> str | None:
+    """仅在登记指标紧跟六位整数时使用列标题消歧，行内已有单位的无需再加。"""
+    for tail in _ENTITY.finditer(text):
+        if _ends_quantity(text, tail.end()):
+            metric, labelled = _before_number(text[:tail.start()], registry)
+            if not labelled:
+                return _column_kind(metric)
+    return None
+
+
+def entity_codes(text: str, registry=None) -> list[re.Match[str]]:
+    """排除金额、百分数及小数的六位数字，保留股票代码及其在原文中的位置。"""
+    matches = []
+    previous_end = 0
+    for match in _ENTITY.finditer(text):
+        start, end = match.span()
+        # 指标与待核数值之间不允许跨越另一组六位数。逐段找标签，避免反复扫描整行。
+        before = text[previous_end:start]
+        previous_end = end
+        if ratio_prefix(text, start):
+            continue
+        # 小数、千分位与币种标记。逗号也可能分隔两家公司，不能一律排除。
+        if start and text[start - 1] in ".．" and not _DOTTED_CODE.match(text, max(0, start - 3)):
+            continue
+        if start and currency_prefix(text, start):
+            # 问答会把换行折叠为空格。完整表头后紧跟「代码 年度」时，币种不修饰代码。
+            if not (currency_heading(text[:start]) and _PERIOD.match(text[end:].lstrip())):
+                continue
+        if re.search(r"(?<!\d)\d{1,3},$", text[max(0, start - 5):start]):
+            continue
+        if re.match(r"[.．]\d|,\d{3}(?!\d)", text[end:end + 5]):
+            continue
+        if _QUANTITY.match(text, end):
+            continue
+        if start and not before.rstrip().endswith(("代码", "代号")) and parenthetical_unit(text, end):
+            if registry is None or _before_number(before, registry)[0]:
+                continue
+        # 不吞「毛利率（%）600519 2023年」或「…600519与600309」等后置代码。
+        if registry is not None and _ends_quantity(text, end):
+            key, labelled = _before_number(before, registry)
+            kind = _column_kind(key)
+            if labelled or (kind == "amount" and (
+                amount_labels(text) or declares_yuan(text) or foreign_currency(text, heading=True)
+            )) or (kind == "ratio" and ratio_labels(text)):
+                continue
+        matches.append(match)
+    return matches
 
 
 @dataclass(frozen=True)
@@ -109,18 +213,66 @@ def _near_miss(registry: Registry, question: str, alias: str, at: int):
     return best
 
 
-def _match_alias(registry: Registry, question: str):
-    """(命中的别名, 近似命中) —— 两者不会同时非空。
+def _mentions(text: str, terms) -> list[tuple[int, str]]:
+    """逐处保留未被更长术语包含的匹配。同一名字在别处单独出现仍要检查。"""
+    hits = []
+    for term in terms:
+        if not isinstance(term, str) or not term:
+            continue
+        at = text.find(term)
+        while at >= 0:
+            end = at + len(term)
+            hits.append((at, end, term))
+            at = text.find(term, at + 1)
+    # 起点相同先取长的。若已有结束位置更靠右的匹配，则当前这次完全落在其内。
+    visible = []
+    right = 0
+    for at, end, term in sorted(hits, key=lambda hit: (hit[0], -hit[1])):
+        if end > right:
+            visible.append((at, term))
+            right = end
+    return visible
 
-    近似命中是一个二元组 `(题面里那个更长的说法, 我们真正有的那条别名)`。
-    """
-    for alias in sorted(registry.by_alias, key=len, reverse=True):
-        at = question.find(alias)
-        if at < 0:
+
+def explicit_entities(text: str, entity_names, registry=None) -> list[str]:
+    """有明示代码时仍检查并列的其他公司。单个附注简称与代码冲突时仍按代码。"""
+    codes = {m.group(1) for m in entity_codes(text, registry)}
+    if len(codes) != 1 or not hasattr(entity_names, "items"):
+        return sorted(codes)
+    mentions = _mentions(text, entity_names)
+    names = {str(entity_names[n]) for _, n in mentions if entity_names[n]}
+    conjunctions = tuple("和与及或、")
+    if len(names) > 1 or any(
+        text[:at].rstrip().endswith(conjunctions)
+        or text[at + len(name):].lstrip().startswith(conjunctions)
+        for at, name in mentions
+    ):
+        codes.update(names)
+    return sorted(codes)
+
+
+def _alias_candidates(registry: Registry, question: str):
+    """逐个别名查口径冲突，不能让别处的合法命中掩盖近似匹配。"""
+    aliases = []
+    for at, alias in _mentions(question, registry.by_alias):
+        end = at + len(alias)
+        # 英文缩写要有边界，BROAD 中的 ROA 不代表总资产收益率。
+        if alias.isascii() and (
+            (at and question[at - 1].isascii() and question[at - 1].isalpha())
+            or (end < len(question) and question[end].isascii() and question[end].isalpha())
+        ):
             continue
         near = _near_miss(registry, question, alias, at)
-        return (None, near) if near else (alias, None)
-    return None, None
+        if near:
+            return [], near
+        aliases.append(alias)
+    return aliases, None
+
+
+def _match_alias(registry: Registry, question: str):
+    """供核查层定位主体与期间的锚点。是否可以执行由 parse_intent 单独判定。"""
+    aliases, near = _alias_candidates(registry, question)
+    return max(aliases, key=len, default=None), near
 
 
 #: `_match_entities` 的第三种返回：命中了，但**左边**还连着别的字。
@@ -173,15 +325,17 @@ def _right_boundary_ok(q: str, end: int, registry) -> bool:
 
     认不出就返回 `False`（拒答）—— fail-closed 的方向与本模块其余各处一致。
     """
+    # 组织形式只消耗一次，之后仍须有合法边界，避免误认「华鑫科技股份控股」。
+    for suffix in _ORG_SUFFIXES:
+        if q.startswith(suffix, end):
+            end += len(suffix)
+            break
     if end >= len(q):
         return True
     ch = q[end]
     if not _is_ideograph(ch):
         return True
     if ch in _BOUNDARY_CHARS:
-        return True
-    tail0 = q[end:]
-    if any(tail0.startswith(suf) for suf in _ORG_SUFFIXES):
         return True
     if registry is None:
         # 拿不到别名表时**只认前两类**。宁可误拒，不可误答。
@@ -219,35 +373,28 @@ def _match_entities(q: str, entity_names, registry=None):
     误拒还能用六位代码绕过去（拒答理由里就写着怎么绕），
     误答只会让人相信一个错数。两种错不对称，守更危险的那一侧。
     """
-    命中 = {}
-    for 名 in entity_names:
-        if not 名 or not isinstance(名, str):
-            continue
-        at = q.find(名)
-        if at >= 0:
-            命中[名] = at
-    # 一个名字被另一个包含时只留更长的那个（例如同时登记了简称与全称）。
-    命中 = {n: at for n, at in 命中.items() if not any(n != o and n in o for o in 命中)}
+    mentions = _mentions(q, entity_names)
+    命中 = list(dict.fromkeys(name for _, name in mentions))
 
     # 🔴 **先判「是不是两家」，再判「是不是只认出一截」。** 顺序反了会误伤：
     # 「华鑫科技**和**长风制造哪个高」里，「长风制造」左边紧挨着「和」——
     # 那是个连词，不是名字的一部分。2026-09-09 首版就是这么写的，
     # 一条已有的测试当场把它抓了出来。
     if len({str(entity_names[n]) for n in 命中 if entity_names[n]}) > 1:
-        return list(命中)
+        return 命中
 
     # 左边界。**分隔虚词不算越界** —— 2026-09-10 补：此前「2023**年**华鑫科技的
     # 毛利率」这类最常见的中文语序被误拒，卡住的就是一个「年」字，
     # 而它本来就在 `_BOUNDARY_CHARS` 里。两侧用同一张表，不再一边严一边松。
     if any(
         at > 0 and _is_ideograph(q[at - 1]) and q[at - 1] not in _BOUNDARY_CHARS
-        for at in 命中.values()
+        for at, _ in mentions
     ):
         return _AMBIGUOUS_PREFIX
     # 右边界，判据见 docstring 那张表。
-    if any(not _right_boundary_ok(q, at + len(n), registry) for n, at in 命中.items()):
+    if any(not _right_boundary_ok(q, at + len(n), registry) for at, n in mentions):
         return _AMBIGUOUS_SUFFIX
-    return list(命中)
+    return 命中
 
 
 def parse_intent(question: str, registry: Registry, ask_model=None, entity_names=None):
@@ -266,7 +413,11 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
     q = " ".join(str(question).split())
     digest = _sha256(q)
 
-    alias, near = _match_alias(registry, q)
+    aliases, near = _alias_candidates(registry, q)
+    # 分词空格也不能使「净资 产收益率」绕过近似匹配后交给模型定口径。
+    # 只用无空格版本检查风险，不据此加一个题面里没有的命中。
+    if not near and re.search(r"[一-鿿] [一-鿿]", q):
+        _, near = _alias_candidates(registry, q.replace(" ", ""))
     if near:
         asked, have = near
         return Refusal(
@@ -276,6 +427,41 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
             f"它与「{asked}」不是同一个口径，不替提问者做这个判断。",
         )
 
+    # ROE 的口径有加权平均与全面摊薄之分。裸缩写不能让模型代选，即使
+    # 它给出的「加权平均净资产收益率」本身在表内。明确加权的别名仍照常处理。
+    for acronym in re.finditer(r"(?<![A-Za-z_])ROE(?![A-Za-z_])", q, re.IGNORECASE):
+        if not q[:acronym.start()].rstrip().endswith(("加权", "加权平均")):
+            return Refusal(
+                RefusalCode.METRIC_NOT_DEFINED,
+                "ROE 有多种口径，本系统仅支持「加权平均净资产收益率」。请明确所用口径。",
+            )
+    if len({registry.by_alias[a] for a in aliases}) > 1:
+        return Refusal(
+            RefusalCode.INTENT_INCOMPLETE,
+            "题面里出现多个指标：" + "、".join(dict.fromkeys(aliases)) + "。请一次问一个指标。",
+        )
+
+    if partial := sub_annual_period(q):
+        return Refusal(
+            RefusalCode.INTENT_INCOMPLETE,
+            f"题面里的「{partial}」指向比年度更细的期间。本路径仅支持年度口径。",
+        )
+
+    scope_refusal = None
+    if scope := separate_scope(q):
+        scope_refusal = Refusal(
+            RefusalCode.INTENT_INCOMPLETE,
+            f"题面含有「{scope}」限定。现有合并报表数据不能用于核对单体或其他主体的口径。",
+        )
+        if not aliases:  # 不把未知的单体口径交给指标归一模型。
+            return scope_refusal
+    if other := period_marker(q):
+        return Refusal(
+            RefusalCode.INTENT_INCOMPLETE,
+            f"题面含有「{other}」限定，不能直接取年报本期或期末值。请明确要核对的年度与时点。",
+        )
+
+    alias = max(aliases, key=len, default=None)
     source = "alias_table"
     if alias is None and ask_model is not None:
         # 模型只做归一，答案仍要过别名表。
@@ -293,7 +479,11 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
             "你要问的那个不在里面。",
         )
 
-    entities = sorted(set(_ENTITY.findall(q)))
+    definition = registry.definitions.get(registry.by_alias[alias])
+    if definition and (conflict := denominator_conflict(q, definition)):
+        return Refusal(RefusalCode.INTENT_INCOMPLETE, conflict)
+
+    entities = explicit_entities(q, entity_names, registry)
     periods = sorted({int(y) for y in _PERIOD.findall(q)})
     entity_source = "六位代码"
 
@@ -343,6 +533,9 @@ def parse_intent(question: str, registry: Registry, ask_model=None, entity_names
                 "题面里出现多家公司：" + 名单 + "。本路径只处理单主体，不替提问者选一家。",
             )
 
+    # 保留简称边界处的原始诊断，如「某某有限公司子公司」不能归到某某。
+    if scope_refusal is not None:
+        return scope_refusal
     if not entities:
         # ⚠️ 措辞分两种。`h2-02` 的盲审有两个人被旧措辞误导过：
         # 题面里明明写着「华鑫科技」，而系统回「题面里没有主体」——

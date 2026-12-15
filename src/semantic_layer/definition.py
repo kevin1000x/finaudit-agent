@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
+from ._yaml import load_yaml
 
 __all__ = [
     "SIGN_CONVENTIONS",
@@ -119,14 +119,9 @@ def load_definition(path: Path | str) -> MetricDefinition:
     """
     path = Path(path)
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        mark = getattr(exc, "problem_mark", None)
-        where = f"第 {mark.line + 1} 行" if mark is not None else "位置未知"
-        return MetricDefinition(
-            path=path,
-            parse_error=f"{where}：{getattr(exc, 'problem', str(exc))}",
-        )
+        raw = load_yaml(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return MetricDefinition(path=path, parse_error=str(exc))
     if not isinstance(raw, dict):
         raw = {}
 
@@ -268,9 +263,7 @@ def semantic_payload(path: Path | str) -> dict:
 
     这是 `D-034` 那条线的机器判据：改动只碰散文 ⇒ 本函数的返回值逐字节不变。
     """
-    import yaml
-
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    raw = load_yaml(Path(path).read_text(encoding="utf-8")) or {}
     return _strip_prose(raw)
 
 

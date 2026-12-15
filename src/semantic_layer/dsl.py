@@ -36,6 +36,10 @@ class DslError(ValueError):
 class MissingOperandError(RuntimeError):
     """比较运算的操作数缺失。fail-closed：不返回 False，直接抛错。"""
 
+    def __init__(self, message: str, *, path: str | None = None):
+        super().__init__(message)
+        self.path = path
+
 
 class _Missing:
     """缺失哨兵。与取值为零严格区分（R6）。"""
@@ -431,7 +435,8 @@ def _eval_node(node: Node, row: dict) -> bool:
             path = getattr(missing_side, "path", "<literal>")
             raise MissingOperandError(
                 f"比较运算的操作数 {path} 缺失。"
-                "请先用 is_missing() 判缺，或把该情形写进 undefined_conditions。"
+                "请先用 is_missing() 判缺，或把该情形写进 undefined_conditions。",
+                path=path,
             )
         return _compare(node.op, left, right)
     if isinstance(node, Not):
