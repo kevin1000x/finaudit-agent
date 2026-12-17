@@ -6,9 +6,9 @@ current_phase: "02"
 current_phase_name: "执行路径与 Web 壳，待独立复核及外部可访问性验收"
 status: phase-2-partial-phase-3-offline-verified   # Phase 3 收窄为离线核对并收口，2026-12-15 操作者认可（D-050）
 stopped_at: "按 D-047 不单独组织 R-3，AC-06 仍 UNVERIFIED。线上入口限团队访问（2026-12-12 云端记录，2026-12-15 并入时未复核线上）。"
-last_updated: "2026-12-15"
-last_activity: 2026-12-15
-last_activity_desc: "并入云端分支 codex/six-phase-delivery（Phase 3 离线核对、知识层、本机核查页与 React 工作台联调），云端的 D-049 改号 D-050。随后移植 wip 分支的正负号修复：正负不明（破折号、±、会计括号、双重符号）判核不了且不猜数；﹣＋﹢ 与 - + 同等对待，符号集统一到 quantities.SIGNS。"
+last_updated: "2026-12-17"
+last_activity: 2026-12-17
+last_activity_desc: "按操作者裁定统一短破折号：比例词（百分之、千分之、万分之）前的破折号、±、括号或第二个符号，与裸数前一样判正负不明、不填数（两处共用 quantities.UNCLEAR_SIGNS）；原先「–百分之」按负号读，「—百分之」「±百分之」被当正数判成一致。此前 2026-12-15 并入云端分支 codex/six-phase-delivery（云端的 D-049 改号 D-050），并移植 wip 分支的正负号修复（符号集统一到 quantities.SIGNS）。"
 progress:
   total_phases: 6
   completed_phases: 5   # 0、1、1.5、3、4
@@ -101,7 +101,7 @@ Task 3 人工检查点由操作者指定复核 SC-2 / SC-3 / SC-4 三条，**复
 | | |
 |---|---|
 | 指标定义 | **20 / 20** 合规，`advisory_only` 19.0%，未分类 0 |
-| 测试 | **3013 passed, 5 skipped**（2026-12-15 移植正负号修复后本机全量，Windows，Python 3.14.0，含三份巨潮原件；新增 29 项：正负不明不猜数、全角与小号正负号、单位标题下带符号的六位数）。同日并入云端分支后是 2984 passed。5 个跳过都是建符号链接没有权限（Windows 未开开发者模式），Linux CI 上会跑。并入前两边各自的读数：本地 `main` **1259 passed**（2026-11-27，含 `D-049` 新增 20 项：逐字段与整表拒答、三种负控制、批跑读数的计数）；云端 2026-12-12 Python 3.12.14 干净检出 `986747b` 2,594 项通过，19 项依赖外部 PDF，含三份巨潮原件的结果见[复核记录](../docs/agent/phase-02/WEB.md)。CI 的供应链作业因 AKShare 下载量低于门槛失败，处置见 D-036。 |
+| 测试 | **3034 passed, 5 skipped**（2026-12-17 统一短破折号后本机全量，Windows，Python 3.14.0，含三份巨潮原件；新增 22 项：比例词前正负不明的 19 种写法、`read_input` 路径 2 项、承接 1 项；移走 1 项：钉住「–百分之」按负号读的那一格）。2026-12-15 移植正负号修复后是 3013 passed（新增 29 项：正负不明不猜数、全角与小号正负号、单位标题下带符号的六位数），同日并入云端分支后是 2984 passed。5 个跳过都是建符号链接没有权限（Windows 未开开发者模式）；Linux CI（2026-12-15，`755560c`，Python 3.11 与 3.13）各 2997 passed、21 skipped，那 5 项在那里会跑，跳过的是要本机 PDF 的用例。并入前两边各自的读数：本地 `main` **1259 passed**（2026-11-27，含 `D-049` 新增 20 项：逐字段与整表拒答、三种负控制、批跑读数的计数）；云端 2026-12-12 Python 3.12.14 干净检出 `986747b` 2,594 项通过，19 项依赖外部 PDF，含三份巨潮原件的结果见[复核记录](../docs/agent/phase-02/WEB.md)。CI 的供应链作业因 AKShare 下载量低于门槛失败，处置见 D-036。 |
 | 门禁 | **5 道**，与 CI `gates.yml` 逐条相同：pytest / `semantic_layer scan` / `validate` / `check_xrefs` / **`check_gates`**（门禁的门禁，按引入顺序叫「第六道门」），CI 上另跑冻结校验；**供应链 `verify_deps.py` 单独跑，不串进提交链**（它走网络）。⚠️ 2026-11-01 校准：这一格原先写「6 道（第六道 `tests/test_plan_waves.py`）」—— 它本来就在 pytest 里（`testpaths = ["tests"]`），不是独立的一道。第五道（阅读台账）已于 2026-09-11 随 `references/` 移出（`D-043`） |
 | 生产代码 | `src/semantic_layer/` **12 模块**；`src/extractor/` **12 模块**；`src/agent/` **7 模块**（含 `quantities.py`、`qualifiers.py`、`periods.py`）；`src/service/` 含本地复核页（零 Web 框架依赖），`src/knowledge/` 独立运行 |
 | 映射表 | PDF 侧 5 份 **30 / 30**（相等断言）；AKShare 对照侧 3 份 **24 / 30**（**子集**断言，`C-13`） |

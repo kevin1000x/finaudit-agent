@@ -42,6 +42,8 @@
   中间产物写进已在 `.gitignore` 里的 `data/results/`。
 - Bash 工具把中文输出显示成乱码：python 加 `-X utf8`，结果写进文件，用 Read 看。
 - 往文件里写反斜杠用 `chr(92)`；用 Python 整文件改写时先写临时文件再 `os.replace`（病例在 `rules/commands.md`）。
+  不可见字符同理：工具参数里的反斜杠 u 转义会落成真字符，零宽空格要写成 `chr(0x200B)`。
+  `test_conformance` 连未跟踪的 `data/results/*.py` 也扫：2026-12-17 一份探测脚本因此让门禁红过一次（前一次是 12-15 的 Edit 匹配不上）。
 - **冻结题的期望值不能从系统输出抄**，那是 `D-012` 禁止的「迁就模型」；拿不到独立来源就只钉 `metric_id`。
   长小数要加引号：YAML 读成 float 会静默截到 17 位（2026-10-31 因此丢弃过一次冻结）。
 - **不要往 `metrics/*.yaml` 加新键**：新键默认进口径指纹 ⇒ 必须升 `version` ⇒ `frozen-01` 有 14/20 题

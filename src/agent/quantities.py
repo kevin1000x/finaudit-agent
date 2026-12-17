@@ -8,8 +8,13 @@ from decimal import Decimal
 #: 原先各处各写一份 `-−－负+`，「﹣」「＋」「﹢」这些复制粘贴来的字形没收进去，
 #: 符号就被丢掉，「﹣50.6%」被当成 50.6% 判成一致；而判「变动」的那一处同样不认，
 #: 「变动﹣91.96%」也被当成水平值去比。破折号、±、会计括号不在这里 —— 它们让正负
-#: 不明，见 `verify.py` 的 `_UNCLEAR_SIGN`。`-` 必须排第一，放进字符类才是字面量。
+#: 不明，见下面的 `UNCLEAR_SIGNS`。`-` 必须排第一，放进字符类才是字面量。
 SIGNS = "-−－﹣负+＋﹢"
+#: 紧挨在数前、或在「百分之」这类比例词前时让正负不明的字符：再来一个正负号（双重符号，
+#: 「负-50.6%」）、各种破折号（「–50.6%」可能是负号，也可能是破折号）、± / ∓、会计括号的
+#: 左半边（「(50.6%)」在报表里常表示负数）。`verify._UNCLEAR_SIGN` 管裸数，`ratio_prefix`
+#: 管比例词，两处共用这一份（`N-104`）。仍以 `-` 开头，放进字符类才是字面量。
+UNCLEAR_SIGNS = SIGNS + "‐‑‒–—―﹘±∓(（"
 
 AMOUNT_METRICS = frozenset({
     "free_cash_flow", "net_working_capital", "net_profit_attributable_excl_nonrecurring",
@@ -146,9 +151,11 @@ _RATE_HEAD = r"(?:(?:比例)?单位[:：为是=]?)"
 _RATE_ONLY = re.compile(rf"[（(]?{_RATE_HEAD}?({_RATE})[）)]?", re.I)
 _RATE_IN_PARENS = re.compile(rf"[（(]{_RATE_HEAD}?{_RATE}[）)]", re.I)
 _RATE_LABEL = re.compile(rf"(?:[（(]{_RATE_HEAD}?|{_RATE_HEAD})({_RATE})", re.I)
-# 「–百分之」的短破折号按负号读（`ratio_prefix` 里换成 `-`），是云端分支定下、有测试钉住的；
-# 裸数前的同一个字符则按正负不明拒判（`verify._UNCLEAR_SIGN`）。两处口径不一，待操作者定（`N-103`）。
-_RATE_PREFIX = re.compile(rf"([{SIGNS}–](?:\s*的)?\s*)?([百千万])\s*分\s*之\s*$")
+# 比例词前缀只收 `SIGNS` 里的正负号。破折号、±、括号或第二个符号出现在比例词之前时，
+# 与出现在裸数之前一样按正负不明拒判（`N-104`，2026-12-17 操作者裁定）。原先「–百分之」
+# 按负号读、判「不一致」，而「—百分之」「±百分之」的那个字符被跳过，按正数判成「一致」。
+_RATE_PREFIX = re.compile(rf"([{SIGNS}](?:\s*的)?\s*)?([百千万])\s*分\s*之\s*$")
+_UNCLEAR_BEFORE_RATE = re.compile(rf"[{UNCLEAR_SIGNS}]的?$")
 _RATE_CHANGE = re.compile(rf"[（(]{_RATE_HEAD}?{_RATE}[）)]|[百千万]分之", re.I)
 _RATE_CONFLICT = re.compile(
     r"[\d.．](?:[%％‰‱]|成|倍)(?:[%％‰‱元倍]|万元|亿元)"
@@ -188,6 +195,8 @@ class RatioPrefix:
     symbol: str
     sign: str
     conflict: bool
+    #: 比例词（或它前面那个正负号）之前紧挨着 `UNCLEAR_SIGNS` 里的字符：正负不明，不取这个数。
+    unclear: bool
 
 
 def ratio_prefix(text: str, at: int) -> RatioPrefix | None:
@@ -200,8 +209,9 @@ def ratio_prefix(text: str, at: int) -> RatioPrefix | None:
     sign = match[1][0] if match[1] else ""
     symbol = {"百": "%", "千": "‰", "万": "‱"}[match[2]]
     prior = "".join(before[:match.start()].split())
-    conflict = bool(re.search(rf"(?:[十百千万亿]|分之|[{SIGNS}–%])$", prior))
-    return RatioPrefix(left + match.start(), symbol, "-" if sign == "–" else sign, conflict)
+    conflict = bool(re.search(r"(?:[十百千万亿]|分之|%)$", prior))
+    unclear = bool(_UNCLEAR_BEFORE_RATE.search(prior))
+    return RatioPrefix(left + match.start(), symbol, sign, conflict, unclear)
 
 
 def compound_amount(text: str) -> bool:
