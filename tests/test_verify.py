@@ -94,7 +94,10 @@ def test_复制负号不翻转结论且保留原文(sign, monkeypatch):
     assert sign + "6.57％" in result["page"]
 
 
-@pytest.mark.parametrize("token", ["–50.6%", "— 50.6%", "(50.6%)", "（50.6%）", "±50.6%", "负-50.6%"])
+@pytest.mark.parametrize("token", [
+    "–50.6%", "— 50.6%", "(50.6%)", "（50.6%）", "±50.6%", "负-50.6%",
+    "–百分之50.6", "（百分之50.6）",  # 比例词前同样正负不明（`N-104`）
+])
 def test_正负不明不猜数也不降为问答(token, registry, source):
     text = f"贵州茅台 2023 年归母净利率 {token}"
     report = read_input(text, registry, source=source)
@@ -120,10 +123,11 @@ def test_全角与小号正号照常比较且保留原文(sign, registry, source
     assert claim.stated.text == sign + "50.6%"
 
 
-def test_正负不明的一句照样立下主体与期间供后句承接(registry, source):
+@pytest.mark.parametrize("token", ["(50.6%)", "–百分之50.6"])
+def test_正负不明的一句照样立下主体与期间供后句承接(token, registry, source):
     """不核的只是那个数。这一句写下的公司和年份仍然是后一句承接的来源。"""
     first, second = read_input(
-        "贵州茅台 2023 年归母净利率 (50.6%)，毛利率 91.96%", registry, source=source
+        f"贵州茅台 2023 年归母净利率 {token}，毛利率 91.96%", registry, source=source
     ).claims
     assert first.verdict is Verdict.NOT_COVERED and first.stated is None
     assert second.verdict is Verdict.CONSISTENT

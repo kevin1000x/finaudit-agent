@@ -46,7 +46,7 @@ from .qualifiers import (
     PERIOD_WORDS, annotation_parts, heading_basis, is_basis_note, is_display_note, period_marker, separate_scope, source_name_conflict,
 )
 from .quantities import (
-    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, SIGNS, UNIT_PATTERN,
+    AMOUNT, AMOUNT_METRICS, HEADING_UNIT, RATIOS, SCALE, SIGNS, UNCLEAR_SIGNS, UNIT_PATTERN,
     ColumnLabels, UnitHeading, amount_labels, comparison_text, compound_amount, compound_ratio, foreign_currency,
     join_currency_lines, normalize_unit, ratio_labels, ratio_prefix,
 )
@@ -150,12 +150,13 @@ _NUMERIC_TRANSLATION = str.maketrans({
     "−": "-", "－": "-", "﹣": "-", "负": "-", "＋": "+", "﹢": "+", "．": ".",
     ",": "", " ": "", "\t": "", "\n": "", "\r": "",
 })
-#: 🔴 **正负不明，不猜**（`N-103`）。数紧跟在下面这些字符之后时不取它：
+#: 🔴 **正负不明，不猜**（`N-103`）。数紧跟在 `UNCLEAR_SIGNS` 里的字符之后时不取它：
 #: 已经吃进一个符号、前面还有一个（「负-50.6%」）；破折号（「–50.6%」可能是
 #: 负号，也可能是破折号）；± / ∓；会计括号（「(50.6%)」在报表里常表示负数）。
 #: 原先这些字符被跳过，数按正数去比 ——「归母净利率 –50.6%」判成「一致」，
-#: 正是本仓反复点名的那种看起来完全正常的错判定。
-_UNCLEAR_SIGN = re.compile(r"[" + SIGNS + r"‐‑‒–—―﹘±∓(（]\s*$")
+#: 正是本仓反复点名的那种看起来完全正常的错判定。写在「百分之」这类比例词前的，
+#: 由 `ratio_prefix` 用同一份字符判（`N-104`），见 `_as_stated`。
+_UNCLEAR_SIGN = re.compile(r"[" + UNCLEAR_SIGNS + r"]\s*$")
 # 「等值」与 `_NON_EQUALITY` 的拒判同一类说法（`test_claim_safety` 钉着括号这一格）。
 _UNCLEAR_SIGN_REASON = (
     "数值前的符号或括号使正负不明确，这不是一个能直接比较的等值声明。"
@@ -342,6 +343,11 @@ def numbers_in(text: str, registry=None) -> list:
 def _as_stated(m, *, unit_override=None, prefix_sign="", original=None):
     if _UNCLEAR_SIGN.search(m.string, 0, m.start()):
         return None
+    # 比例词前正负不明的同样不取（`N-104`）：「–百分之50.6」「（百分之50.6）」，
+    # 以及比例词前后各有一个符号的「负百分之-50.6」。
+    prefix = ratio_prefix(m.string, m.start())
+    if prefix and (prefix.unclear or (prefix.sign and m.group(1)[0] in SIGNS)):
+        return None
     raw = m.group(1)
     unit = unit_override or (normalize_unit(m.group(2)) if m.group(2) else None)
     try:
@@ -384,8 +390,8 @@ def _apply_units(stated, number, seg, qualified, heading: UnitHeading, metric_id
 
     prefix = ratio_prefix(qualified, number.start())
     if prefix:
-        # 「百分之91.96%」重复声明倍率。「负百分之-91.96」有两个符号。
-        if prefix.conflict or stated.unit or (prefix.sign and number[1][0] in SIGNS):
+        # 「百分之91.96%」重复声明倍率。「负百分之-91.96」这类正负不明的，`_as_stated` 已挡在前面（`N-104`）。
+        if prefix.conflict or stated.unit:
             return stated, True, inherited
         ratios += (prefix.symbol,)
 

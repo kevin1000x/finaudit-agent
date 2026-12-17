@@ -106,13 +106,29 @@ def test_paste_boundaries_do_not_change_the_scale(display):
 
 
 @pytest.mark.parametrize("display", [
-    "－\u200b百分之91.96", "负的百分之91.96", "–百分之91.96", "负百分之91.96", "﹣百分之91.96",
+    "－\u200b百分之91.96", "负的百分之91.96", "负百分之91.96", "﹣百分之91.96",
 ])
 def test_sign_and_words_are_retained_in_the_record(display):
     item, = claims(BASE + display)
     assert item["verdict"] == "INCONSISTENT"
     assert Decimal(item["stated_value"]) == Decimal("-.9196")
     assert item["stated_text"] == display and display in item["reason"]
+
+
+# `N-104`（2026-12-17 操作者裁定）：比例词前的破折号、±、括号或第二个符号，与裸数前一样按正负不明拒判，
+# 不填猜出来的数。原先「–百分之」按负号读、判「不一致」；「—百分之」「±百分之」的那个字符被跳过，
+# 按正数判成「一致」，报告里的原文也少了它；括号与双重符号虽拒判，报告里却填着猜出来的数。
+@pytest.mark.parametrize("display", [
+    "–百分之91.96", "– 百分之91.96", "–" + chr(0x200B) + "百分之91.96", "–的百分之91.96",
+    "—百分之91.96", "―百分之91.96", "‐百分之91.96", "‑百分之91.96", "‒百分之91.96", "﹘百分之91.96",
+    "±百分之91.96", "∓百分之91.96", "（百分之91.96）", "(百分之91.96)",
+    "负-百分之91.96", "负百分之-91.96", "—千分之919.6", "（万分之9196）", "变动–百分之91.96",
+])
+def test_unclear_sign_before_ratio_words_is_not_compared(display):
+    item, = claims(BASE + display)
+    assert item["verdict"] == "NOT_COVERED"
+    assert item["stated_value"] is None
+    assert "正负不明" in item["reason"]
 
 
 @pytest.mark.parametrize("display", [
