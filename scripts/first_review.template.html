@@ -1,0 +1,612 @@
+<!doctype html>
+<!-- 由 scripts/build_first_review.py 打包；排版与交互源文件在 scripts/first_review.template.html。 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>FinAudit · 五分钟复核</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23076356'/%3E%3Cpath fill='white' d='M7 8h22l-4 5H7zm0 8h15l-4 5H7zm0 8h8l-4 5H7z'/%3E%3Cpath d='m19 25 3 3 7-9' fill='none' stroke='%2370eeba' stroke-width='2.5'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --canvas:#f5f7f6; --surface:#fff; --sub:#f6f8f7; --ink:#152620; --muted:#53645e;
+      --line:#dfe5e2; --rule:#bbc9c3; --accent:#076356; --hover:#034e40; --wash:#ecf9f2;
+      --warn:#925308; --wrong:#aa3027; --focus:#087f66; --radius:8px; --gap:clamp(22px,3vw,40px);
+      --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+      font:15px/1.6 Inter,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+      color:var(--ink); background:var(--canvas); font-variant-numeric:tabular-nums;
+    }
+    * {box-sizing:border-box}
+    body,h1,h2,h3,p,fieldset,figure,dialog,pre {margin:0}
+    [hidden],.print-only {display:none!important}
+    h1,h2,h3,legend {text-wrap:balance; font-weight:650; line-height:1.35}
+    h1 {font-size:clamp(26px,2.5vw,34px); letter-spacing:-.035em; margin:8px 0}
+    h2,legend {font-size:18px; padding:0}
+    p {text-wrap:pretty}
+    button,a,summary {touch-action:manipulation; -webkit-tap-highlight-color:transparent}
+    button,a {font:inherit; color:inherit; font-weight:550; cursor:pointer}
+    button {padding:0; border:0; background:none}
+    a {color:var(--accent); text-decoration:underline; text-decoration-color:var(--rule); text-underline-offset:4px}
+    a:hover {text-decoration-color:currentColor}
+    :focus-visible {outline:3px solid var(--focus); outline-offset:3px}
+    [tabindex="-1"]:focus {outline:none}
+    svg {height:18px; width:18px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linejoin:round; stroke-linecap:round; flex:none}
+    button,a,.row,.brand,.meta,.actions,.byline {display:inline-flex; align-items:center; gap:8px}
+    .row {display:flex; justify-content:space-between; gap:16px}
+    .wrap {width:min(1080px,calc(100% - 80px)); margin-inline:auto}
+    body>header {background:var(--surface); border-bottom:1px solid var(--line)}
+    body>header .wrap {min-height:68px}
+    .brand {gap:10px; font-size:21px; letter-spacing:-.7px; font-weight:700}
+    .brand svg {width:33px; height:33px; stroke:none}
+    .brand span {font-size:14px; font-weight:500; letter-spacing:.04em; border-left:1px solid var(--line); margin-left:6px; padding-left:16px; color:var(--muted)}
+    .actions {gap:14px; flex-wrap:wrap}
+    .btn {min-height:42px; border-radius:6px; padding:8px 14px; font-size:14px; justify-content:center; border:1px solid var(--rule); background:var(--surface); text-decoration:none; white-space:nowrap}
+    .btn:hover {background:var(--sub); border-color:var(--muted)}
+    .text {color:var(--muted); min-height:40px; font-size:14px; text-decoration:none}
+    .text:hover {color:var(--accent); text-decoration:underline; text-underline-offset:4px}
+    .primary {background:var(--accent); color:white; border-color:var(--accent); padding-inline:20px; min-height:46px; font-size:15px; gap:16px}
+    .primary:hover {background:var(--hover); border-color:var(--hover)}
+    .switcher {margin:24px 0 14px; gap:10px; flex-wrap:wrap}
+    .switcher nav {display:flex; gap:24px; flex-wrap:wrap}
+    .case {min-height:46px; border-bottom:3px solid transparent; font-size:16px; color:var(--muted); gap:9px}
+    .case[aria-pressed=true] {color:var(--accent); border-color:currentColor; font-weight:650}
+    .case:hover {color:var(--hover)}
+    .case b {font:500 13px var(--mono)}
+    .case svg {width:15px; color:var(--accent)}
+    .meta,.small {font-size:13px; color:var(--muted)}
+    .meta svg {height:16px; width:16px}
+    .paper {background:var(--surface); border:1px solid var(--line); border-radius:12px; box-shadow:0 2px 4px #162b2210}
+    .cover {padding:16px var(--gap); min-height:185px; border-bottom:1px solid var(--line)}
+    .cover div {padding-block:10px}
+    .cover img {width:clamp(166px,19.5vw,218px); height:auto; flex:none; margin-right:2%}
+    .cover p {color:var(--muted)}
+    .byline {font-size:14px; color:var(--accent); font-weight:600}
+    .byline span {font:13px var(--mono); color:var(--muted); margin-left:6px; padding-left:14px; border-left:1px solid var(--rule)}
+    .grid {display:grid; grid-template-columns:1fr 1.1fr}
+    .column {padding:27px var(--gap) 25px; min-width:0}
+    .column+.column {border-left:1px solid var(--line)}
+    fieldset {border:none; min-inline-size:0; padding:0}
+    .caption {font:600 13px var(--mono); color:var(--accent); margin-right:9px}
+    .helper {font-size:14px; line-height:1.6; margin-top:7px; color:var(--muted)}
+    .lines {margin-top:20px; display:grid; gap:12px}
+    .pick {display:flex; align-items:center; gap:12px; border:1px solid var(--rule); border-radius:var(--radius); cursor:pointer; min-height:72px; padding:12px 16px}
+    .pick:hover {border-color:var(--accent)}
+    .pick:has(:checked) {background:var(--wash); border-color:var(--accent); box-shadow:inset 0 0 0 .5px var(--accent)}
+    .pick:has(:focus-visible) {outline:3px solid var(--focus); outline-offset:3px}
+    .pick input {accent-color:var(--accent); margin:0; width:18px; height:18px; flex:none; outline-offset:1px}
+    .pick .amount {margin-left:auto; font-size:23px; font-weight:650; letter-spacing:-.035em}
+    .pick .letter {color:var(--muted); font:14px var(--mono)}
+    .amount {white-space:nowrap; font-variant-numeric:tabular-nums}
+    .ledger {margin-top:15px; border-block:1px solid var(--rule)}
+    .ledger .row,.ledger label {min-height:48px; border-radius:0; border:none; padding:8px 10px; gap:9px; font-size:14px}
+    .ledger label {border-top:1px solid var(--line)}
+    .ledger label:hover {background:var(--sub)}
+    .ledger label:has(:checked) {box-shadow:inset 3px 0 var(--accent); background:var(--wash)}
+    .ledger .amount,.comparison .amount {font:500 15px/1.5 var(--mono); letter-spacing:-.025em}
+    .ledger .row {color:var(--muted); background:var(--sub)}
+    .ledger .row span+span {color:var(--ink)}
+    .equation {margin-top:11px; font-size:14px; color:var(--muted); gap:8px; flex-wrap:wrap}
+    output {font:600 16px var(--mono); color:var(--accent)}
+    .tray {border-top:1px solid var(--line); padding:18px var(--gap); flex-wrap:wrap}
+    .source {font-size:14px; color:var(--accent); min-height:42px; gap:9px}
+    .source:hover {text-decoration:underline; text-underline-offset:4px}
+    .validation {color:var(--warn); font-size:14px; padding:0 var(--gap) 16px}
+    main>footer {padding:17px 2px 32px; flex-wrap:wrap; gap:5px 14px}
+    footer a {font-size:13px; text-decoration:none}
+    footer a:hover {text-decoration:underline}
+    .result-head {padding:20px var(--gap); border-bottom:1px solid var(--line); flex-wrap:wrap; gap:4px}
+    .result-head .helper {margin-top:0}
+    #feedback {font-weight:600; color:var(--accent)}
+    .judgment,.comparison {padding:13px 0; border-bottom:1px solid var(--line); gap:10px; flex-wrap:wrap}
+    .judgment b {font-weight:600}
+    .judgment .letter {font-family:var(--mono); margin-right:10px; color:var(--muted)}
+    .badge {color:var(--accent); font-size:14px; display:inline-flex; align-items:center; gap:5px; font-weight:600}
+    .badge[data-verdict=INCONSISTENT] {color:var(--wrong)}
+    .badge[data-verdict=AMBIGUOUS_BASIS] {color:var(--warn)}
+    .comparison {font-size:14px; gap:8px; display:grid; grid-template-columns:1fr auto auto}
+    .comparison strong {text-align:right; min-width:78px; font-family:var(--mono)}
+    .comparison.chosen {color:var(--accent)}
+    .column>h2 {margin-bottom:7px}
+    .column .more {font-size:14px; margin-top:14px; line-height:1.75}
+    .citation {margin:0 var(--gap) 24px; padding:16px 18px; border-left:3px solid var(--accent); background:var(--wash)}
+    .citation h3 {font-size:14px; color:var(--accent)}
+    .citation button {color:var(--accent); font-size:14px; min-height:32px}
+    .citation p {margin-block:4px 6px; font-weight:550}
+    #links {display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 14px; font-size:13px}
+    #notice {font-weight:500; font-size:13px}
+    #editorial {color:var(--muted); font-size:13px; padding:0 var(--gap) 18px}
+    .readout {gap:18px; flex-wrap:wrap}
+    .readout .text {color:var(--accent)}
+    dialog {color:var(--ink); background:var(--surface); width:min(900px,94vw); max-height:90vh; max-height:90dvh; margin:auto; border:1px solid var(--line); border-radius:12px; padding:0; overscroll-behavior:contain}
+    dialog::backdrop {background:#0e201dbc}
+    body:has(dialog[open]) {overflow:hidden}
+    dialog>header {position:sticky; top:0; background:var(--surface); padding:12px 24px; border-bottom:1px solid var(--line)}
+    dialog .close {min-width:42px; min-height:42px; justify-content:center; border-radius:6px}
+    dialog .close:hover {background:var(--sub)}
+    dialog .inside {padding:20px 24px 26px}
+    dialog p+p,dialog p+button,dialog pre {margin-top:16px}
+    dialog h3 {font-size:15px; margin:16px 0 5px}
+    #info,#manual {width:min(570px,94vw)}
+    code,pre {font:13px/1.7 var(--mono)}
+    code,pre,textarea {overflow-wrap:anywhere; white-space:pre-wrap; border-radius:6px; background:var(--sub)}
+    pre,textarea {display:block; padding:14px; border:1px solid var(--line); width:100%}
+    textarea {color:inherit; font:inherit; resize:vertical; margin-top:12px}
+    figcaption {margin-bottom:7px; font-size:14px}
+    figcaption a {min-height:40px; white-space:nowrap}
+    figure {margin-top:14px}
+    .sheet-crop {overflow:auto; border:1px solid var(--line); background:white; border-radius:5px}
+    .sheet-crop img {display:block; width:100%; min-width:650px}
+    .fingerprint {margin-top:18px; overflow-wrap:anywhere; font-size:12px; color:var(--muted)}
+    .fingerprint code {padding:2px 4px}
+    #report .btn {margin-top:14px}
+    @media(prefers-reduced-motion:no-preference) {
+      button,.pick {transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+    }
+    @media(max-width:970px) {
+      .wrap {width:calc(100% - 44px)}
+      .pick {gap:9px; padding:12px}
+      .pick .amount {font-size:20px}
+      .ledger .amount {font-size:14px}
+      .column {padding-inline:20px}
+      .grid {grid-template-columns:1fr 1.12fr}
+      .comparison {grid-template-columns:1fr auto}
+      .comparison .amount {grid-row:2; font-size:14px}
+      .comparison strong {grid-column:2; grid-row:1/3}
+    }
+    @media(max-width:800px) {
+      .wrap {width:min(670px,calc(100% - 32px))}
+      .grid {grid-template-columns:1fr}
+      .column {padding:22px var(--gap)}
+      .column+.column {border-left:none; border-top:1px solid var(--line)}
+      .cover {min-height:0}
+      .cover img {width:135px; margin:0}
+      .lines {margin-top:14px}
+      .pick {min-height:58px}
+      .switcher {align-items:baseline; margin-top:14px}
+      .switcher .meta {display:none}
+      .comparison {grid-template-columns:1fr auto auto}
+      .comparison .amount,.comparison strong {grid-row:auto; grid-column:auto}
+      .tray {gap:10px}
+      .tray .actions {margin-left:auto}
+    }
+    @media(max-width:550px) {
+      :root {--gap:16px}
+      .wrap {width:calc(100% - 24px)}
+      body>header .wrap {min-height:58px; gap:8px}
+      .brand {font-size:19px; gap:7px}
+      .brand svg {width:29px; height:29px}
+      .brand span,.case b,.optional {display:none}
+      .actions {gap:12px}
+      body>header .btn {min-height:42px; padding:5px 9px}
+      .switcher {margin:7px 0 10px}
+      .switcher nav {width:100%; gap:12px}
+      .case {font-size:15px; flex:1; justify-content:center; gap:4px; white-space:nowrap}
+      .cover {position:relative; padding:19px var(--gap)}
+      .cover div {padding:0}
+      .cover img {position:absolute; width:73px; top:14px; right:var(--gap)}
+      .byline {display:flex; flex-wrap:wrap; width:calc(100% - 70px); gap:4px; min-height:43px}
+      .byline span {border:0; margin:0; padding:0; width:100%; font-size:12px}
+      h1 {font-size:23px; margin:14px 0 7px; text-wrap:pretty}
+      h2,legend {font-size:17px}
+      .cover p,.helper {font-size:14px}
+      .column {padding-block:18px}
+      .lines {gap:9px}
+      .pick {font-size:14px; padding:10px; gap:8px}
+      .pick .amount {font-size:19px}
+      .ledger label,.ledger .row {padding:10px 6px; gap:6px; font-size:13px}
+      .ledger .amount {font-size:13px; letter-spacing:-.035em}
+      .equation {font-size:13px}
+      .tray {padding-block:10px 16px; gap:4px}
+      .tray .actions {width:100%; justify-content:space-between}
+      .tray .primary {flex:1; max-width:220px; padding-inline:10px; gap:10px}
+      .citation {padding:10px 12px; margin-bottom:15px}
+      .citation .row {gap:6px; flex-wrap:wrap}
+      .comparison {grid-template-columns:1fr auto}
+      .comparison .amount {grid-row:2}
+      .comparison strong {grid-column:2; grid-row:1/3}
+      .judgment {font-size:14px; gap:6px}
+      .judgment .letter {margin-right:6px}
+      .badge {font-size:13px}
+      .readout {gap:16px}
+      .readout .text {font-size:14px}
+      dialog>header,dialog .inside {padding:12px 15px}
+      dialog .row {gap:8px}
+      figcaption.row {flex-wrap:wrap; gap:0 7px}
+      main>footer {display:block!important; padding:15px 2px 24px}
+      main>footer a {min-height:40px}
+    }
+    @media(max-width:370px) {
+      :root {--gap:12px}
+      .ledger label,.ledger .row {display:grid; grid-template-columns:auto 1fr; gap:3px 8px}
+      .ledger label input {grid-row:1/3}
+      .ledger .amount {grid-column:2; margin:0; font-size:14px}
+      .ledger .row span {grid-column:1/-1}
+      .pick .letter {display:none}
+      .actions {gap:9px}
+      .case {font-size:14px}
+    }
+    @page {size:A4; margin:16mm}
+    @media print {
+      :root {--gap:12pt; --canvas:white; --ink:black; --muted:#333; --accent:#064e42; font-size:11pt}
+      .wrap {width:100%; max-width:none}
+      body>header .actions,.switcher,.tray,button,.validation,dialog,main>footer,svg:not(.brand svg),#liveStatus {display:none!important}
+      .print-only {display:block!important}
+      body>header .wrap {min-height:42pt}
+      .paper {border:0; box-shadow:none}
+      .cover {min-height:94pt; padding:10pt 0}
+      .cover img {width:115pt; position:static}
+      .byline {display:block; width:auto; min-height:auto}
+      .byline span {padding-left:8pt}
+      h1 {font-size:18pt; margin:6pt 0}
+      .grid {display:block}
+      .column {padding:13pt 0}
+      .column+.column {border:0; border-top:1px solid var(--line)}
+      .pick,.ledger label,.ledger .row {min-height:30pt; padding:6pt 10pt}
+      .lines {margin-top:9pt; gap:6pt}
+      .pick .amount {font-size:14pt}
+      .pick input {width:12pt; height:12pt}
+      .ledger .amount {font-size:11pt}
+      .ledger {margin-top:7pt}
+      #reference {font-size:9pt; overflow-wrap:anywhere; padding-top:10pt; border-top:1px solid var(--rule)}
+      .citation {margin-inline:0}
+      a {text-decoration:none}
+      a,button {color:inherit}
+      .notes {margin:8pt 0 22pt; padding-bottom:29pt; border-bottom:1px solid var(--rule)}
+      .result-head {padding:10pt 0}
+      .comparison {grid-template-columns:1fr auto auto}
+      .comparison .amount,.comparison strong {grid-row:auto; grid-column:auto}
+      .judgment,.comparison {padding:6pt 0}
+    }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="display:none" aria-hidden="true">
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 3l-1 1v1m0 3v.1"/></symbol>
+    <symbol id="print" viewBox="0 0 24 24"><path d="M6 8V3h12v5M6 17H3V8h18v9h-3M6 14h12v7H6zM17 11h1"/></symbol>
+    <symbol id="go" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="out" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+    <symbol id="book" viewBox="0 0 24 24"><path d="M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1Zm0 0v14"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16H3V3h13v1"/></symbol>
+    <symbol id="doc" viewBox="0 0 24 24"><path d="M13 3H5v18h14V9l-6-6v6h6M9 13h6m-6 4h4"/></symbol>
+    <symbol id="tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="warning" viewBox="0 0 24 24"><path d="M12 3 2 20h20L12 3ZM12 9v5m0 3v.1"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap row">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9" fill="#076356"/><path fill="white" d="M7 8h22l-4 5H7zm0 8h15l-4 5H7zm0 8h8l-4 5H7z"/><path d="m19 25 3 3 7-9" stroke="#70eeba" stroke-width="2.5"/></svg>
+        FinAudit<span>财报结论核查</span>
+      </div>
+      <div class="actions">
+        <button class="text" data-open="info"><svg aria-hidden="true"><use href="#help"/></svg>使用说明</button>
+        <button class="btn" id="printCase"><svg aria-hidden="true"><use href="#print"/></svg>打印<span class="optional">本题</span></button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>请在浏览器中启用 JavaScript 查看这两道固定案例。也可以直接阅读<a href="https://github.com/kevin1000x/finaudit-agent#wanhua-growth">仓库中的文字版</a>。</noscript>
+    <div class="switcher row">
+      <nav aria-label="选择年报案例">
+        <button class="case" aria-pressed="true"><b>01</b>万华化学 · 2019</button>
+        <button class="case" aria-pressed="false"><b>02</b>贵州茅台 · 2023</button>
+      </nav>
+      <span class="meta"><svg aria-hidden="true"><use href="#clock"/></svg>每题约 5 分钟</span>
+    </div>
+    <article class="paper" aria-labelledby="title">
+      <div class="cover row">
+        <div>
+          <div class="byline">五分钟复核<span id="filing"></span></div>
+          <h1 id="title" tabindex="-1"></h1>
+          <p id="subtitle"></p>
+        </div>
+        <img src="{{LENS}}" alt="" width="512" height="384">
+      </div>
+      <form id="exercise" novalidate autocomplete="off">
+        <div class="grid">
+          <section class="column">
+            <fieldset>
+              <legend><span class="caption">01</span>选一句写进报告</legend>
+              <p class="helper" id="company"></p>
+              <div class="lines">
+                <label class="pick"><input type="radio" name="claim" value="0"><span class="letter">A</span><span class="wording"></span><span class="amount"></span></label>
+                <label class="pick"><input type="radio" name="claim" value="1"><span class="letter">B</span><span class="wording"></span><span class="amount"></span></label>
+              </div>
+            </fieldset>
+          </section>
+          <section class="column">
+            <fieldset>
+              <legend><span class="caption">02</span><span id="selectField"></span></legend>
+              <p class="helper" id="tableNote"></p>
+              <div class="ledger">
+                <div class="row"><span id="baseLabel"></span><span class="amount" id="baseValue"></span></div>
+                <label class="pick"><input type="radio" name="field" value="0"><span class="wording"></span><span class="amount"></span></label>
+                <label class="pick"><input type="radio" name="field" value="1"><span class="wording"></span><span class="amount"></span></label>
+              </div>
+              <div class="row equation"><span id="formula"></span><output id="rate" aria-live="polite"></output></div>
+            </fieldset>
+          </section>
+        </div>
+        <p id="error" role="alert" class="validation" hidden></p>
+        <div class="tray row">
+          <button type="button" data-open="sourceView" class="source"><svg aria-hidden="true"><use href="#book"/></svg>查看年报原件<span class="small" id="pages"></span></button>
+          <div class="actions">
+            <button type="button" class="text" id="skip">直接看解析</button>
+            <button type="submit" class="btn primary">核对我的选择<svg aria-hidden="true"><use href="#go"/></svg></button>
+          </div>
+        </div>
+        <div class="print-only notes">我选的表述和取数依据（年报页码、行列、理由）：</div>
+      </form>
+      <section id="result" hidden aria-label="核查结果">
+        <div class="row result-head">
+          <h2 id="readAs" tabindex="-1"></h2><p id="feedback" class="helper"></p>
+        </div>
+        <div class="grid">
+          <div class="column">
+            <h2>逐条判定</h2>
+            <div id="verdicts"></div>
+            <p class="more" id="explain"></p>
+          </div>
+          <div class="column">
+            <h2 id="basis"></h2>
+            <div id="amounts"></div>
+            <p class="more" id="contrast"></p>
+          </div>
+        </div>
+        <section class="citation">
+          <div class="row">
+            <h3>可引用的表述</h3>
+            <button id="copyCitation"><svg aria-hidden="true"><use href="#copy"/></svg>复制结论与出处</button>
+          </div>
+          <p id="sentence"></p>
+          <div id="links"></div>
+          <span id="notice" role="status"></span>
+        </section>
+        <p id="editorial"></p>
+        <div class="row tray">
+          <div class="row readout">
+            <button data-open="sourceView" class="source"><svg aria-hidden="true"><use href="#book"/></svg>年报摘录</button>
+            <button data-open="report" class="text"><svg aria-hidden="true"><use href="#doc"/></svg>引擎原文</button>
+          </div>
+          <div class="actions">
+            <button class="text" id="reset">重做本题</button>
+            <button class="btn primary" id="next"><span></span><svg aria-hidden="true"><use href="#go"/></svg></button>
+          </div>
+        </div>
+      </section>
+      <div class="print-only" id="reference"></div>
+    </article>
+    <footer class="row small">
+      <p>固定案例，展示离线核查记录。选择只保留在当前页面。</p>
+      <a href="https://github.com/kevin1000x/finaudit-agent#怎么自己验一遍" target="_blank" rel="noopener noreferrer">用自己的结论核查 · GitHub<svg aria-hidden="true"><use href="#out"/></svg></a>
+    </footer>
+  </main>
+  <dialog id="info" aria-labelledby="infoTitle">
+    <header class="row"><h2 id="infoTitle">如何复核这两份年报</h2></header>
+    <div class="inside">
+      <p>用五分钟核对一句话。先选表述，再选用来复算的金额。可以随时查看年报摘录，或在原件里搜索标出的金额。时间由你掌握。</p>
+      <h3>怎么看结果？</h3>
+      <p>“一致”只说明数值符合这份年报和指定口径。“口径未声明”表示即使数字对得上，读者也不知道用的是哪种算法。</p>
+      <h3>这里能核哪些内容？</h3>
+      <p>这份文件只包含万华化学 2019 年、贵州茅台 2023 年两个练习。判定来自 FinAudit 预先运行的报告，选择只切换对照结果，不会执行新输入。题解与引用示例是人工整理的。</p>
+      <p>查看摘录和作答无需联网。打开巨潮原件或 GitHub 需要联网。打印当前页可另存为 PDF，重做后可打印空白题卡。</p>
+    </div>
+  </dialog>
+  <dialog id="sourceView" aria-labelledby="sourceTitle">
+    <header class="row"><h2 id="sourceTitle"></h2></header>
+    <div class="inside">
+      <p class="small">下方是年报原页裁片。可横向查看；点击页码打开巨潮原件，未跳页时搜索图下的文字。</p>
+      <div id="sources"></div>
+      <p class="fingerprint">原件 SHA-256：<code id="hash"></code></p>
+    </div>
+  </dialog>
+  <dialog id="report" aria-labelledby="reportTitle">
+    <header class="row"><h2 id="reportTitle">引擎核查原文</h2></header>
+    <div class="inside">
+      <p class="small" id="version"></p>
+      <h3>实际输入</h3><p id="raw"></p>
+      <a class="btn" id="download">下载完整报告 TXT</a>
+      <pre tabindex="0" id="rawReport"></pre>
+    </div>
+  </dialog>
+  <dialog id="manual" aria-labelledby="manualTitle">
+    <header class="row"><h2 id="manualTitle">手动复制</h2></header>
+    <div class="inside">
+      <p>浏览器未允许自动复制。按 Ctrl+C 或 ⌘C，手机可长按复制。</p>
+      <textarea id="copyText" aria-label="结论和出处" rows="8" readonly></textarea>
+    </div>
+  </dialog>
+  <template id="close"><button class="close" aria-label="关闭" autofocus><svg aria-hidden="true"><use href="#cross"/></svg></button></template>
+  <template id="decision"><div class="row judgment"><div><span class="letter"></span><b></b></div><span class="badge"><svg aria-hidden="true"><use/></svg><span></span></span></div></template>
+  <template id="comparison"><div class="comparison"><span></span><span class="amount"></span><strong></strong></div></template>
+  <template id="clip"><figure><figcaption class="row"><strong></strong><a target="_blank" rel="noopener noreferrer"><span></span><svg aria-hidden="true"><use href="#out"/></svg></a></figcaption><div class="sheet-crop" tabindex="0"><img alt=""></div><p class="small"></p></figure></template>
+  <script id="cases" type="application/json">{{CASES}}</script>
+  <script>
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const fragment = id => $(id).content.firstElementChild.cloneNode(true);
+    const cases = JSON.parse($('cases').textContent);
+    const tabs = [...document.querySelectorAll('.case')];
+    const form = $('exercise');
+    const labels = {
+      INCONSISTENT:['不一致','cross'], CONSISTENT:['一致','tick'], AMBIGUOUS_BASIS:['口径未声明','warning']
+    };
+    const prompts = [
+      {
+        title:'万华化学的营收，涨了还是跌了？',
+        intro:'同一份年报，2018 年有两列营业收入。换一列，增长就可能变成下降。',
+        statements:[['营业收入同比增长','12.26%'], ['营业收入同比下降','6.57%']],
+        pick:'选出同比计算的分母', table:'主要会计数据 · 第 6 页', formula:'本年收入 ÷ 上年收入 − 1',
+        answer:'按调整后的比较数，营收下降 6.57%',
+        explain:'2019 年 2 月，公司吸收合并了万华化工。年报第 7 页说明已调整前期比较数据。要按本年报口径计算同比，应取调整后的上年数。',
+        basis:'两个分母，两种增速',
+        contrast:'本年营业收入为 68,050,668,650.78 元。除以上年调整前的数再减 1，确实得到 +12.26%，但合并范围不同。第 75 页合并利润表列的是调整后金额。',
+        citation:'按 2019 年报列示的调整后比较数，万华化学 2019 年营业收入同比下降 6.57%。',
+        note:'核查时用“营业收入同比增长率 -6.57%”表示下降。引擎标出了比较期调整；用调整前金额复算 12.26% 是人工对照。'
+      },
+      {
+        title:'都是 50.6%，少写“归母”可以吗？',
+        intro:'贵州茅台的合并利润表列了两种净利润。分母取营业收入，分子该用哪一行？',
+        statements:[['净利率为','50.6%'], ['归母净利率为','50.6%']],
+        pick:'选出计算利润率的分子', table:'合并利润表 · 第 63–64 页', formula:'所选利润 ÷ 营业收入',
+        answer:'50.6% 对应的是归母净利率',
+        explain:'只写“净利率”，没说明利润里是否包含少数股东损益。数值碰巧与归母口径一致，也不能替作者选定口径。',
+        basis:'换一行利润，结果就不同',
+        contrast:'分母都是营业收入 147,693,604,994.14 元。用归母净利润算得约 50.60%，按一位小数写作 50.6%；用净利润则约为 52.49%。',
+        citation:'贵州茅台 2023 年归母净利率（归属于母公司股东的净利润 ÷ 营业收入）约为 50.6%。',
+        note:'核查依据是归母净利率定义。52.49% 是换用包含少数股东损益的净利润后得到的人工对照值。'
+      }
+    ];
+    let current = 0;
+    const progress = cases.map(() => ({claim:'',field:'',revealed:false,skipped:false}));
+    function pageLink(page) {return `${cases[current].url}#page=${page}`;}
+    function sourceName(c) {return `${c.name}《${c.year} 年年度报告》`;}
+    function markPicks() {
+      const {claim,field} = form.elements;
+      const state = progress[current];
+      state.claim = claim.value;
+      state.field = field.value;
+      $('rate').textContent = cases[current].choices[field.value]?.rate ?? '待选取';
+      $('error').hidden = true;
+    }
+    function showCase(index) {
+      current = index;
+      const c = cases[index], prompt = prompts[index], state = progress[index];
+      tabs.forEach((tab,i) => tab.setAttribute('aria-pressed',String(index===i)));
+      $('filing').textContent = `${c.code}.SH  /  ${c.year} 年报`;
+      $('company').textContent = `${c.name} · ${c.year} 年度`;
+      $('baseLabel').textContent = c.year + ' 年营业收入';
+      $('baseValue').textContent = c.base;
+      $('selectField').textContent = prompt.pick;
+      $('tableNote').textContent = prompt.table + '，单位：人民币元';
+      $('formula').textContent = prompt.formula;
+      const pageNumbers = c.sources.map(s => s.page).join('、');
+      $('pages').textContent = `第 ${pageNumbers} 页`;
+      $('reference').textContent = `${sourceName(c)} 第 ${pageNumbers} 页（巨潮资讯）　${c.url}`;
+      form.querySelectorAll('input').forEach(input => {
+        const i = Number(input.value), line = input.closest('label');
+        const [word,number] = input.name==='claim' ? prompt.statements[i] : [c.choices[i].label,c.choices[i].amount];
+        line.querySelector('.wording').textContent = word;
+        line.querySelector('.amount').textContent = number;
+        input.checked = state[input.name] === input.value;
+      });
+      markPicks();
+      $('sources').replaceChildren();
+      $('sourceTitle').textContent = sourceName(c);
+      $('hash').textContent = c.sha256;
+      for (const s of c.sources) {
+        const fig = fragment('clip');
+        fig.querySelector('strong').textContent = s.title;
+        fig.querySelector('a').href = pageLink(s.page);
+        fig.querySelector('a span').textContent = `原件第 ${s.page} 页`;
+        const img = fig.querySelector('img');
+        img.src = s.image;
+        img.alt = `${sourceName(c)}第 ${s.page} 页，${s.title}，定位词：${s.key}`;
+        fig.querySelector('p').textContent = '搜索：' + s.key;
+        $('sources').append(fig);
+      }
+      form.hidden = state.revealed;
+      $('result').hidden = !state.revealed;
+      $('title').textContent = state.revealed ? prompt.answer : prompt.title;
+      $('subtitle').textContent = state.revealed ? sourceName(c) + ' · 复核记录' : prompt.intro;
+      $('notice').textContent = '';
+      if (state.revealed) showResults(c,prompt,state);
+    }
+    function showResults(c,prompt,state) {
+      const claimOK = c.verdicts[state.claim] === 'CONSISTENT';
+      const fieldOK = Number(state.field) === c.correct;
+      $('readAs').textContent = c.page.split('\n')[0];
+      $('feedback').textContent = state.skipped ? '已跳过作答' :
+        (claimOK ? '表述符合口径' : '表述需修改') + '，' + (fieldOK ? '取数正确' : '取数需调整');
+      $('verdicts').replaceChildren();
+      $('amounts').replaceChildren();
+      c.verdicts.forEach((verdict,i) => {
+        const line = fragment('decision');
+        const [label,icon] = labels[verdict];
+        line.querySelector('.letter').textContent = i===0?'A':'B';
+        line.querySelector('b').textContent = prompt.statements[i].join(' ');
+        line.querySelector('.badge').dataset.verdict = verdict;
+        line.querySelector('use').setAttribute('href','#'+icon);
+        line.querySelector('.badge span').textContent = label;
+        $('verdicts').append(line);
+      });
+      c.choices.forEach((choice,i) => {
+        const row = fragment('comparison');
+        row.classList.toggle('chosen',i===c.correct);
+        row.firstElementChild.textContent = choice.label;
+        row.querySelector('.amount').textContent = choice.amount;
+        row.querySelector('strong').textContent = choice.rate;
+        $('amounts').append(row);
+      });
+      for (const id of ['explain','basis','contrast']) $(id).textContent = prompt[id];
+      $('sentence').textContent = prompt.citation;
+      $('links').replaceChildren('出处：' + sourceName(c));
+      for (const s of c.sources) {
+        const link = document.createElement('a');
+        link.href = pageLink(s.page); link.target = '_blank'; link.rel = 'noopener noreferrer';
+        link.textContent = `第 ${s.page} 页 ↗`; link.title = s.title;
+        $('links').append(link);
+      }
+      $('editorial').textContent = prompt.note;
+      $('version').textContent = `核查口径 v${c.version} · 固定输入 · 未启用模型 · 以下为服务返回的原文`;
+      $('raw').textContent = c.input;
+      $('rawReport').textContent = c.page;
+      $('download').href = 'data:text/plain;charset=utf-8,' + encodeURIComponent(c.page);
+      $('download').download = `FinAudit-${c.code}-${c.year}.txt`;
+      $('next').firstElementChild.textContent = current===0 ? '下一题：贵州茅台' : '回看万华化学';
+    }
+    function reveal(skipped) {
+      const state = progress[current];
+      state.revealed = true; state.skipped = skipped;
+      showCase(current);
+      $('title').focus();
+    }
+    form.addEventListener('change',markPicks);
+    form.addEventListener('submit',event => {
+      event.preventDefault();
+      markPicks();
+      const missing = ['claim','field'].find(name => !form.elements[name].value);
+      if (missing) {
+        $('error').textContent = missing==='claim' ? '请先选一句报告表述。' : '请再选一个用于复算的金额。';
+        $('error').hidden = false;
+        form.elements[missing][0].focus();
+        return;
+      }
+      reveal(false);
+    });
+    $('skip').onclick = () => reveal(true);
+    $('reset').onclick = () => {
+      progress[current] = {claim:'',field:'',revealed:false,skipped:false};
+      showCase(current); $('title').focus();
+    };
+    $('next').onclick = () => {showCase(1-current); $('title').focus();};
+    tabs.forEach((button,i) => button.onclick = () => showCase(i));
+    $('printCase').onclick = () => window.print();
+    document.querySelectorAll('dialog').forEach(dialog => {
+      const close = fragment('close');
+      close.onclick = () => dialog.close();
+      dialog.querySelector('header').append(close);
+    });
+    document.querySelectorAll('[data-open]').forEach(button => button.onclick = () => {
+      const dialog = $(button.dataset.open);
+      dialog.showModal(); dialog.scrollTop = 0;
+    });
+    $('copyCitation').onclick = async () => {
+      const id = current, c = cases[id], state = progress[id];
+      const text = [prompts[id].citation, '出处：'+sourceName(c),
+        ...c.sources.map(s => `第 ${s.page} 页，${s.title} ${pageLink(s.page)}`)].join('\n');
+      try {
+        await navigator.clipboard.writeText(text);
+        if (id===current && state===progress[id]) $('notice').textContent = '已复制结论和原件链接。';
+      } catch {
+        if (id!==current || state!==progress[id] || document.querySelector('dialog[open]')) return;
+        $('copyText').value = text;
+        $('manual').showModal(); $('copyText').focus(); $('copyText').select();
+      }
+    };
+    showCase(0);
+  </script>
+</body>
+</html>

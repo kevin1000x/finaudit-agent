@@ -10,6 +10,7 @@ README 说「逐字是系统的输出」，那一天起这句话就是假的，�
 
 from __future__ import annotations
 
+import json
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -76,6 +77,36 @@ def test_首页同一读数的两种表述():
         assert source["column_header"] in section
         amount = Decimal(answer["inputs"][field])
         assert re.search(rf"第 {source['page']} 页列示{label}\s*{re.escape(f'{amount:,.2f}')} 元", section)
+
+
+def test_随仓复核页使用真实引擎原文和正确的比较列():
+    html = REPO / "docs/public/first-review.html"
+    assert html.is_file(), "先用 python scripts/build_first_review.py 生成离线复核页"
+    doc = html.read_text(encoding="utf-8")
+    payload = doc.split('<script id="cases" type="application/json">', 1)[1].split('</script>', 1)[0]
+    wanhua, moutai = json.loads(payload)
+    assert wanhua["input"] == _quote_after(_text(), "## 万华化学")
+    assert moutai["input"] == _quote_after(_text(), "## 茅台净利率")
+    for case, field, verdict, pages in [
+        (wanhua, "is.operating_revenue_prior_as_presented", "INCONSISTENT", [6, 7, 75]),
+        (moutai, "is.net_profit_attributable_to_parent", "AMBIGUOUS_BASIS", [63, 64]),
+    ]:
+        status, result = api.verify_endpoint({"text": case["input"]})
+        assert status == 200 and result["page"] == case["page"]
+        claims = result["report"]["claims"]
+        assert [c["verdict"] for c in claims] == case["verdicts"] == [verdict, "CONSISTENT"]
+        answer = claims[1]["answer"]
+        assert case["version"] == answer["metric_version"]
+        assert case["base"] == f'{Decimal(answer["inputs"]["is.operating_revenue_current"]):,.2f}'
+        picked = case["choices"][case["correct"]]
+        assert picked["amount"] == f'{Decimal(answer["inputs"][field]):,.2f}'
+        assert [s["page"] for s in case["sources"]] == pages
+        assert all(s["image"].startswith("data:image/") for s in case["sources"])
+        assert case["sha256"][:16] in case["page"]
+    assert [(r["amount"], r["rate"]) for r in wanhua["choices"]] == [
+        ("72,837,108,238.47", "-6.57%"), ("60,621,193,436.91", "+12.26%")]
+    assert [(r["amount"], r["rate"]) for r in moutai["choices"]] == [
+        ("77,521,476,277.80", "52.49%"), ("74,734,071,550.75", "50.60%")]
 
 
 def test_它长什么样_逐字是系统的输出():
