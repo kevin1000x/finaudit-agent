@@ -63,7 +63,10 @@
   它的静默错误是反面教材（`D-013`）；它用的 PyMuPDF 是 AGPL，本仓不许链接（`D-014`）。
   它的 Fog 指数、情感词典、Supabase 缓存与本项目无关。借的是托管：核查端点挂在它的 `/audit/*` 下。
 - 易混淆仓库（别搞错）：
-  - `cninfo-analyzer-web`（TypeScript）是上面那个的 **Web 前端**，已克隆到 `../cninfo-analyzer-web`，用于演示
+  - `cninfo-analyzer-web`（TypeScript）是上面那个的 **Web 前端**，独立仓克隆在 `../cninfo-analyzer-web`。
+    ⚠️ 2026-10-08 起它以 `git subtree` 并进了后端仓的 `web/`，线上 Pages 从后端仓构建部署；
+    后端仓的 `release-lock.json` 钉着前端与本仓的上游提交（2026-12-19 核对：前端 `c54a3e8`，本仓 `4b08fb0`）。
+    **只改独立仓不会上线**，要按后端仓 `INTEGRATION.md` 同步进它的 `web/`
   - `data secret` 是操作者的另一个**私有**项目，**D-004 禁止读取、复制、引用**。它的仓库名不写进公开仓（`N-97`）；
     拿不准手边某个仓是不是它，就按它处理，先问操作者
 - 仓库：`kevin1000x/finaudit-agent`，默认分支 `main`，remote 走 HTTPS + `gh` 凭据助手
